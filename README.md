@@ -71,6 +71,8 @@ VITE_SUPABASE_URL=https://<project-ref>.supabase.co
 VITE_SUPABASE_ANON_KEY=<anon public key>
 ```
 
+Dashboard Supabase versi baru menampilkan key dengan format `sb_publishable_…` (menu **API Keys**) — itu sama dengan *anon key* dan bisa langsung dipakai. Spasi atau tanda kutip yang ikut tersalin akan dibersihkan otomatis.
+
 Jika `.env` belum diisi, aplikasi menampilkan layar petunjuk (tidak crash). Setelah mengubah `.env`, hentikan dan jalankan ulang `npm run dev`.
 
 ## 4. Menjalankan
@@ -163,7 +165,7 @@ Script membuat 2 user uji sementara, menjalankan 13 pengecekan (baca/tulis/hapus
 
 1. Push proyek ke GitHub (file `.env` & `.env.local` sudah di-ignore).
 2. Di Vercel: **Add New → Project** → pilih repo. Framework preset **Vite** terdeteksi otomatis (build `npm run build`, output `dist`).
-3. Tambahkan Environment Variables `VITE_SUPABASE_URL` dan `VITE_SUPABASE_ANON_KEY`.
+3. Tambahkan Environment Variables `VITE_SUPABASE_URL` dan `VITE_SUPABASE_ANON_KEY` di **Project → Settings → Environment Variables** (bukan *Team Environment Variables*). Pilih tipe **Config** (nilainya publik, jadi tidak perlu *Secret*) dan centang Production, Preview, Development. Peringatan kuning di `VITE_SUPABASE_ANON_KEY` boleh diabaikan — key ini memang dirancang untuk terlihat di browser. Env variable baru berlaku setelah **Redeploy** atau push commit baru.
 4. Deploy. File `vercel.json` sudah mengatur rewrite agar rute React Router (mis. `/result/...`) tidak 404 saat di-refresh.
 5. Tambahkan domain Vercel ke **Site URL** & **Redirect URLs** Supabase (§2c).
 
