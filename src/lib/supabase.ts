@@ -1,17 +1,38 @@
 import { createClient } from '@supabase/supabase-js'
 
-const url = import.meta.env.VITE_SUPABASE_URL as string | undefined
-const anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined
+/** Hapus spasi & tanda kutip yang sering ikut tersalin ke env variable. */
+const clean = (v: string | undefined) => (v ?? '').trim().replace(/^["']|["']$/g, '').trim()
 
-/** false jika .env belum diisi → App menampilkan layar petunjuk setup. */
-export const isSupabaseConfigured = Boolean(
-  url && anonKey && url.startsWith('http') && !url.includes('xxxxxxxx'),
-)
+const url = clean(import.meta.env.VITE_SUPABASE_URL).replace(/\/+$/, '')
+const anonKey = clean(import.meta.env.VITE_SUPABASE_ANON_KEY)
+
+function isValidUrl(v: string): boolean {
+  try {
+    const u = new URL(v)
+    return u.protocol === 'https:' || u.protocol === 'http:'
+  } catch {
+    return false
+  }
+}
+
+/** Alasan konfigurasi belum valid (null = sudah benar). Ditampilkan di layar setup. */
+export const supabaseConfigProblem: string | null = !url
+  ? 'VITE_SUPABASE_URL belum diisi.'
+  : url.includes('xxxxxxxx')
+    ? 'VITE_SUPABASE_URL masih berisi contoh dari .env.example.'
+    : !isValidUrl(url)
+      ? `VITE_SUPABASE_URL tidak valid: "${url}". Harus diawali https://, contoh https://abcd1234.supabase.co`
+      : !anonKey
+        ? 'VITE_SUPABASE_ANON_KEY belum diisi.'
+        : null
+
+/** false jika env belum diisi/valid → App menampilkan layar petunjuk setup. */
+export const isSupabaseConfigured = supabaseConfigProblem === null
 
 // Nilai dummy dipakai hanya agar createClient tidak melempar error saat .env kosong.
 export const supabase = createClient(
-  isSupabaseConfigured ? url! : 'https://placeholder.supabase.co',
-  isSupabaseConfigured ? anonKey! : 'placeholder-anon-key',
+  isSupabaseConfigured ? url : 'https://placeholder.supabase.co',
+  isSupabaseConfigured ? anonKey : 'placeholder-anon-key',
   {
     auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true },
   },

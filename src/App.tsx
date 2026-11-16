@@ -1,6 +1,7 @@
 import { lazy, Suspense } from 'react'
 import { BrowserRouter, Route, Routes } from 'react-router-dom'
 import AppLayout from './components/AppLayout'
+import ErrorBoundary from './components/ErrorBoundary'
 import { GuestOnly, RequireAdmin, RequireAuth } from './components/guards'
 import SetupScreen from './components/SetupScreen'
 import { FullPageLoader } from './components/ui'
@@ -29,9 +30,16 @@ const AdminAnalyses = lazy(() => import('./admin/AdminAnalyses'))
 const AdminHairstyles = lazy(() => import('./admin/AdminHairstyles'))
 
 export default function App() {
-  if (!isSupabaseConfigured) return <SetupScreen />
   return (
-    <BrowserRouter>
+    <ErrorBoundary>
+      <BrowserRouter>{isSupabaseConfigured ? <AppRoutes /> : <SetupScreen />}</BrowserRouter>
+    </ErrorBoundary>
+  )
+}
+
+function AppRoutes() {
+  return (
+    <>
       <ToastProvider>
         <AuthProvider>
           <Suspense fallback={<FullPageLoader />}>
@@ -67,6 +75,6 @@ export default function App() {
           </Suspense>
         </AuthProvider>
       </ToastProvider>
-    </BrowserRouter>
+    </>
   )
 }
