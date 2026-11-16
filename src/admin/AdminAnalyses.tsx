@@ -4,6 +4,7 @@ import { Link } from 'react-router-dom'
 import LevelBadge from '../components/LevelBadge'
 import { EmptyState, ErrorBox, FullPageLoader, PageHeader } from '../components/ui'
 import { CALIBRATION_COLUMNS, toCalibrationRow } from '../lib/calibration'
+import { ALGORITHM_VERSION } from '../lib/faceConfig'
 import { downloadCsv, toCsv } from '../lib/csv'
 import { FACE_SHAPE_LABEL, FACE_SHAPES, LEVELS } from '../lib/constants'
 import { formatDate } from '../lib/format'
@@ -83,16 +84,16 @@ export default function AdminAnalyses() {
     downloadCsv(`cukurai-analisis-${new Date().toISOString().slice(0, 10)}.csv`, toCsv(data))
   }
 
-  const v2Count = rows.filter((r) => r.algorithm_version === 'v2' && r.raw_metrics).length
+  const v2Count = rows.filter((r) => r.algorithm_version === ALGORITHM_VERSION && r.raw_metrics).length
 
   /** CSV raw_metrics semua hasil v2 → bahan `npm run calibrate`. */
   const exportCalibration = () => {
     const data = rows.map(toCalibrationRow).filter((x): x is Record<string, unknown> => x !== null)
     if (data.length === 0) {
-      toast('Belum ada hasil analisis versi v2 untuk dikalibrasi.', 'info')
+      toast(`Belum ada hasil analisis versi ${ALGORITHM_VERSION} untuk dikalibrasi.`, 'info')
       return
     }
-    downloadCsv(`cukurai-kalibrasi-v2-${new Date().toISOString().slice(0, 10)}.csv`, toCsv(data, [...CALIBRATION_COLUMNS]))
+    downloadCsv(`cukurai-kalibrasi-${ALGORITHM_VERSION}-${new Date().toISOString().slice(0, 10)}.csv`, toCsv(data, [...CALIBRATION_COLUMNS]))
     toast(`${data.length} baris data kalibrasi diekspor`)
   }
 

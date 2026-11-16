@@ -47,14 +47,14 @@ export function loadFaceLandmarker(): Promise<FaceLandmarker> {
 }
 
 /** Deteksi landmark wajah pada satu gambar/frame → input untuk analyzeFrames(). */
-export async function detectFrame(image: HTMLImageElement | HTMLCanvasElement): Promise<FrameInput> {
+export async function detectFrame(image: HTMLImageElement | HTMLCanvasElement, focalPx?: number | null): Promise<FrameInput> {
   const landmarker = await loadFaceLandmarker()
   const result = landmarker.detect(image)
   const width = image instanceof HTMLImageElement ? image.naturalWidth : image.width
   const height = image instanceof HTMLImageElement ? image.naturalHeight : image.height
   const faces: Point[][] = result.faceLandmarks.map((face) => face.map((p) => ({ x: p.x, y: p.y, z: p.z })))
   const matrix = result.facialTransformationMatrixes?.[0]?.data
-  return { faces, width, height, matrix: matrix ? Array.from(matrix) : null }
+  return { faces, width, height, matrix: matrix ? Array.from(matrix) : null, focalPx: focalPx ?? null }
 }
 
 export interface MeshConnections {

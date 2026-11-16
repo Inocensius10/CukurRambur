@@ -5,7 +5,8 @@
  * Semua konstanta ada di ./faceConfig.ts.
  *
  * Alur:
- *  0. Landmark → koordinat metrik 3D (x·W, y·H, z·W) → estimasi pose (penyelarasan
+ *  0. Landmark → koordinat metrik 3D (x·W, y·H, z·W) → koreksi perspektif kamera
+ *     (selfie dekat membuat wajah tampak lebih panjang) → estimasi pose (penyelarasan
  *     Procrustes/Horn ke model kanonik MediaPipe) → frontalisasi (invers rotasi)
  *     → satuan IOD (jarak pusat iris).
  *  1. Fitur R1–R5.  2. z-score populasi.  3. Keanggotaan bentuk berbasis ciri.
@@ -63,6 +64,19 @@ export interface FrameMetrics {
   /** Lebar/tinggi dalam satuan IOD. */
   widths: { faceHeight: number; foreheadWidth: number; cheekboneWidth: number; jawWidth: number; chinWidth: number }
   faceWidthRatio: number
+  /** Focal length (px) yang dipakai untuk koreksi perspektif; null = tidak dikoreksi. */
+  focalPx: number | null
+}
+
+/** Titik ternormalisasi (0..1) pada foto, untuk menggambar garis wajah. */
+export type OverlayPoint = [number, number]
+export interface FaceOverlay {
+  /** lebar/tinggi foto */
+  aspect: number
+  /** Kontur wajah berurutan melingkar */
+  contour: OverlayPoint[]
+  /** Titik ukur: top, chin, foreheadA/B, cheekA/B, jawA/B, chinA/B */
+  points: Record<'top' | 'chin' | 'foreheadA' | 'foreheadB' | 'cheekA' | 'cheekB' | 'jawA' | 'jawB' | 'chinA' | 'chinB', OverlayPoint>
 }
 
 /** Metrik inti yang cukup untuk menghitung semua skor (juga dipakai scripts/calibrate.ts). */
@@ -106,6 +120,9 @@ export interface RawMetrics {
   validFrames: number
   frameStd: { R1: number; balance: number }
   source: 'camera' | 'upload'
+  perspective: { applied: boolean; focalPx: number | null }
+  /** Garis wajah untuk ditampilkan di atas foto (v2.1+). */
+  overlay: FaceOverlay | null
   shapeLabel: string
   confidence: Confidence
   uncertainty: number
@@ -138,6 +155,11 @@ export interface FrameInput {
   height: number
   /** facialTransformationMatrixes[0].data (4×4 column-major), opsional. */
   matrix?: number[] | null
+  /**
+   * Focal length kamera dalam piksel gambar ini. Kosong = perkiraan dari FACE_CONFIG.perspective.
+   * Infinity = kamera ortografis (tanpa perspektif, mis. data sintetis).
+   */
+  focalPx?: number | null
 }
 
 export type FaceErrorCode = 'NO_FACE' | 'MULTIPLE_FACES' | 'TOO_SMALL' | 'TURNED' | 'PITCHED' | 'TILTED' | 'MOVING' | 'MODEL'
@@ -313,6 +335,52 @@ export function toMetric(landmarks: Point[], width: number, height: number): Vec
   return landmarks.map((p) => ({ x: p.x * width, y: p.y * height, z: (p.z ?? 0) * width }))
 }
 
+/** Focal length (px) default dari asumsi setara 35 mm pada sisi terpanjang gambar. */
+export function defaultFocalPx(width: number, height: number, cfg: FaceConfig = FACE_CONFIG): number {
+  return (cfg.perspective.focal35mm / 36) * Math.max(width, height)
+}
+
+/**
+ * Koreksi perspektif: titik yang lebih jauh dari kamera (z lebih besar) tampak lebih kecil
+ * sebesar D/(D+Δ). Kebalikannya: skala ulang tiap titik dengan (1 + Δz/f) terhadap pusat gambar.
+ * Δz = kedalaman relatif MediaPipe (skala ≈ x) terhadap rata-rata titik kaku. Karena Δz dalam
+ * piksel sudah mengecil saat wajah jauh, koreksi otomatis menyesuaikan jarak; yang diasumsikan
+ * hanya focal length.
+ */
+export function perspectiveCorrect(pts: Vec3[], width: number, height: number, focalPx: number, cfg: FaceConfig = FACE_CONFIG): Vec3[] {
+  if (!Number.isFinite(focalPx) || focalPx <= 0) return pts
+  const anchors = cfg.landmarks.poseAnchors
+  const zRef = anchors.reduce((s, i) => s + pts[i].z, 0) / anchors.length
+  const cx = width / 2
+  const cy = height / 2
+  return pts.map((p) => {
+    const k = 1 + (p.z - zRef) / focalPx
+    return { x: cx + (p.x - cx) * k, y: cy + (p.y - cy) * k, z: p.z }
+  })
+}
+
+/** Ambil titik-titik garis wajah (koordinat foto asli, belum dikoreksi). */
+export function extractOverlay(landmarks: Point[], width: number, height: number, cfg: FaceConfig = FACE_CONFIG): FaceOverlay {
+  const L = cfg.landmarks
+  const pt = (i: number): OverlayPoint => [round(landmarks[i].x, 4), round(landmarks[i].y, 4)]
+  return {
+    aspect: round(width / height, 4),
+    contour: L.faceOval.map(pt),
+    points: {
+      top: pt(L.top),
+      chin: pt(L.chin),
+      foreheadA: pt(L.foreheadA),
+      foreheadB: pt(L.foreheadB),
+      cheekA: pt(L.cheekA),
+      cheekB: pt(L.cheekB),
+      jawA: pt(L.jawA),
+      jawB: pt(L.jawB),
+      chinA: pt(L.chinA),
+      chinB: pt(L.chinB),
+    },
+  }
+}
+
 /** Estimasi rotasi kepala dengan menyelaraskan titik kaku ke model kanonik. */
 export function estimatePose(pts: Vec3[], cfg: FaceConfig = FACE_CONFIG): { R: Mat3; pose: Pose } {
   const idx = cfg.landmarks.poseAnchors
@@ -374,11 +442,20 @@ export function mirrorAsymmetry(pts: Vec3[], iod: number, cfg: FaceConfig = FACE
  * Ukur satu wajah (Langkah 0, 1, 4, 5) dan validasi pose (Langkah 7).
  * Melempar FaceAnalysisError bila foto harus diulang.
  */
-export function measureFace(landmarks: Point[], width: number, height: number, matrix?: number[] | null, cfg: FaceConfig = FACE_CONFIG): FrameMetrics {
+export function measureFace(
+  landmarks: Point[],
+  width: number,
+  height: number,
+  opts: { matrix?: number[] | null; focalPx?: number | null } = {},
+  cfg: FaceConfig = FACE_CONFIG,
+): FrameMetrics {
   const L = cfg.landmarks
-  const raw = toMetric(landmarks, width, height)
+  const metric = toMetric(landmarks, width, height)
+  const focal = opts.focalPx ?? defaultFocalPx(width, height, cfg)
+  const applyPerspective = cfg.perspective.enabled && Number.isFinite(focal)
+  const raw = applyPerspective ? perspectiveCorrect(metric, width, height, focal, cfg) : metric
 
-  const faceWidthRatio = Math.hypot(raw[L.cheekA].x - raw[L.cheekB].x, raw[L.cheekA].y - raw[L.cheekB].y) / width
+  const faceWidthRatio = Math.hypot(metric[L.cheekA].x - metric[L.cheekB].x, metric[L.cheekA].y - metric[L.cheekB].y) / width
   if (faceWidthRatio < cfg.validation.minFaceWidthRatio) throw fail('TOO_SMALL')
 
   const { R, pose } = estimatePose(raw, cfg)
@@ -416,7 +493,7 @@ export function measureFace(landmarks: Point[], width: number, height: number, m
       P6: R1,
     },
     pose,
-    poseMediapipe: poseFromMediapipeMatrix(matrix),
+    poseMediapipe: poseFromMediapipeMatrix(opts.matrix),
     widths: {
       faceHeight: H / iod,
       foreheadWidth: wForehead / iod,
@@ -425,6 +502,7 @@ export function measureFace(landmarks: Point[], width: number, height: number, m
       chinWidth: wChin / iod,
     },
     faceWidthRatio,
+    focalPx: applyPerspective ? round(focal, 1) : null,
   }
 }
 
@@ -569,11 +647,14 @@ export function analyzeFrames(frames: FrameInput[], source: 'camera' | 'upload',
   if (frames.length === 0) throw fail('NO_FACE')
   const valid: FrameMetrics[] = []
   const errors: FaceAnalysisError[] = []
+  let overlay: FaceOverlay | null = null
   for (const f of frames) {
     try {
       if (!f.faces || f.faces.length === 0) throw fail('NO_FACE')
       if (f.faces.length > 1) throw fail('MULTIPLE_FACES')
-      valid.push(measureFace(f.faces[0], f.width, f.height, f.matrix, cfg))
+      valid.push(measureFace(f.faces[0], f.width, f.height, { matrix: f.matrix, focalPx: f.focalPx }, cfg))
+      // Garis wajah diambil dari frame valid pertama (frame pertama ≈ saat foto utama diambil)
+      overlay ??= extractOverlay(f.faces[0], f.width, f.height, cfg)
     } catch (err) {
       if (err instanceof FaceAnalysisError) errors.push(err)
       else throw err
@@ -659,6 +740,8 @@ export function analyzeFrames(frames: FrameInput[], source: 'camera' | 'upload',
       validFrames: valid.length,
       frameStd: { R1: round(r1Std, 5), balance: round(balanceStd, 3) },
       source,
+      perspective: { applied: valid[0].focalPx !== null, focalPx: valid[0].focalPx },
+      overlay,
       shapeLabel: label,
       confidence,
       uncertainty,

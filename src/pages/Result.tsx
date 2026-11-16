@@ -1,8 +1,9 @@
 import { toPng } from 'html-to-image'
-import { AlertTriangle, Camera, Download, Info, Ruler, ShieldCheck, Sparkles, Trash2 } from 'lucide-react'
+import { AlertTriangle, Camera, Download, Eye, EyeOff, Info, Ruler, ShieldCheck, Sparkles, Trash2 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import CompareModal from '../components/CompareModal'
+import FaceShapeOverlay, { FaceShapeLegend } from '../components/FaceShapeOverlay'
 import HairstyleCard from '../components/HairstyleCard'
 import LevelBadge from '../components/LevelBadge'
 import ScoreGauge from '../components/ScoreGauge'
@@ -23,7 +24,7 @@ import {
 import { rankShapes } from '../lib/faceAnalysis'
 import { formatDate } from '../lib/format'
 import { downloadDataUrl } from '../lib/image'
-import { FACE_CONFIG, type ProportionKey } from '../lib/faceConfig'
+import { FACE_CONFIG, isV2Family, type ProportionKey } from '../lib/faceConfig'
 import { matchScore, notSuitableHairstyles, type ScoredHairstyle } from '../lib/recommend'
 import { SELFIE_BUCKET, friendlyError, getSelfieSignedUrl, supabase } from '../lib/supabase'
 import type { Analysis, Hairstyle, Profile } from '../lib/types'
@@ -47,6 +48,7 @@ export default function Result() {
   const [compareIndex, setCompareIndex] = useState<number | null>(null)
   const [exporting, setExporting] = useState(false)
   const [deleting, setDeleting] = useState(false)
+  const [showLines, setShowLines] = useState(true)
   const exportRef = useRef<HTMLDivElement>(null)
 
   const load = useCallback(async () => {
@@ -151,7 +153,13 @@ export default function Result() {
     if (!exportRef.current) return
     setExporting(true)
     try {
-      const dataUrl = await toPng(exportRef.current, { pixelRatio: 2, backgroundColor: '#141414', cacheBust: true })
+      const dataUrl = await toPng(exportRef.current, {
+        pixelRatio: 2,
+        backgroundColor: '#141414',
+        cacheBust: true,
+        // Tombol & elemen interaktif tidak ikut dicetak
+        filter: (node) => !(node instanceof HTMLElement && node.dataset.exportIgnore === 'true'),
+      })
       downloadDataUrl(dataUrl, `cukurai-hasil-${analysis?.created_at.slice(0, 10) ?? 'analisis'}.png`)
       toast('Hasil berhasil diunduh')
     } catch (err) {
@@ -198,7 +206,9 @@ export default function Result() {
   const m = analysis.measurements
   const isOwner = analysis.user_id === profile?.id
   // v2 menyimpan raw_metrics; hasil lama (v1) tidak punya label kombinasi/keyakinan/ketidakpastian
-  const raw = analysis.algorithm_version === 'v2' ? analysis.raw_metrics : null
+  const raw = isV2Family(analysis.algorithm_version) ? analysis.raw_metrics : null
+  // v2 awal belum mengoreksi perspektif kamera → bentuk cenderung Lonjong
+  const noPerspective = analysis.algorithm_version === 'v2'
   const confidence = analysis.confidence ?? raw?.confidence ?? null
   const label = raw?.shapeLabel ?? FACE_SHAPE_LABEL[analysis.face_shape]
 
@@ -216,10 +226,24 @@ export default function Result() {
           </span>
         </div>
         <div className="grid gap-5 md:grid-cols-[260px_1fr]">
-          <div className="mx-auto w-full max-w-[260px]">
-            <div className="aspect-[4/5] overflow-hidden rounded-2xl border border-gold-400/30 bg-ink-800">
-              {selfieUrl ? <img src={selfieUrl} alt="Foto Anda" className="h-full w-full object-cover" /> : <div className="grid h-full place-items-center text-xs text-ink-400">Foto tidak tersedia</div>}
-            </div>
+          <div className="mx-auto w-full max-w-[260px] space-y-2">
+            {raw?.overlay && m?.ratios ? (
+              <>
+                <FaceShapeOverlay imageUrl={selfieUrl} overlay={raw.overlay} shape={analysis.face_shape} ratios={m.ratios} showLines={showLines} />
+                <button type="button" data-export-ignore="true" className="btn btn-ghost btn-sm w-full" onClick={() => setShowLines((v) => !v)}>
+                  {showLines ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  {showLines ? 'Sembunyikan garis wajah' : 'Tampilkan garis wajah'}
+                </button>
+                {showLines && <FaceShapeLegend shape={analysis.face_shape} />}
+              </>
+            ) : (
+              <>
+                <div className="aspect-[4/5] overflow-hidden rounded-2xl border border-gold-400/30 bg-ink-800">
+                  {selfieUrl ? <img src={selfieUrl} alt="Foto Anda" className="h-full w-full object-cover" /> : <div className="grid h-full place-items-center text-xs text-ink-400">Foto tidak tersedia</div>}
+                </div>
+                <p className="text-center text-[11px] text-ink-400">Garis bentuk wajah tersedia untuk hasil scan baru.</p>
+              </>
+            )}
           </div>
           <div className="space-y-5">
             <div className="flex flex-wrap items-center gap-5">
@@ -266,6 +290,12 @@ export default function Result() {
                 <AlertTriangle className="h-4 w-4 shrink-0" /> {w}
               </p>
             ))}
+            {noPerspective && (
+              <p className="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                Hasil ini dari rumus v2 awal yang belum mengoreksi perspektif kamera, sehingga bentuk wajah cenderung terbaca Lonjong. Scan ulang untuk hasil yang lebih akurat.
+              </p>
+            )}
             {!raw && <p className="text-xs text-ink-400">Hasil ini dihitung dengan rumus versi lama (v1). Scan ulang untuk hasil dengan rumus terbaru.</p>}
           </div>
         </div>

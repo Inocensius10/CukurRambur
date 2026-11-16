@@ -1,9 +1,9 @@
 /**
  * Format CSV data kalibrasi (dipakai tombol "Export data kalibrasi" di admin
- * dan scripts/calibrate.ts). Hanya hasil algoritma v2 yang punya raw_metrics.
+ * dan scripts/calibrate.ts). Hanya hasil dengan ALGORITHM_VERSION saat ini yang diekspor.
  */
 import type { CoreMetrics, RawMetrics } from './faceAnalysis'
-import type { ProportionKey } from './faceConfig'
+import { ALGORITHM_VERSION, type ProportionKey } from './faceConfig'
 
 export const CALIBRATION_COLUMNS = [
   'id',
@@ -42,7 +42,8 @@ export interface CalibrationSourceRow {
 
 export function toCalibrationRow(r: CalibrationSourceRow): Record<string, unknown> | null {
   const m = r.raw_metrics
-  if (!m || r.algorithm_version !== 'v2') return null
+  // Hanya versi rumus saat ini: data v2 awal (tanpa koreksi perspektif) akan membiaskan kalibrasi
+  if (!m || r.algorithm_version !== ALGORITHM_VERSION) return null
   return {
     id: r.id,
     created_at: r.created_at,

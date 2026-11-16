@@ -7,7 +7,11 @@
  */
 import type { FaceShape } from './types'
 
-export const ALGORITHM_VERSION = 'v2' as const
+// v2   : rumus jujur awal — TANPA koreksi perspektif (selfie dekat → hampir semua Lonjong).
+// v2.1 : + koreksi perspektif kamera, + data garis wajah (overlay) untuk halaman hasil.
+export const ALGORITHM_VERSION = 'v2.1' as const
+/** Hasil dengan versi ini memakai format raw_metrics v2 (untuk tampilan & ekspor). */
+export const isV2Family = (v: string | null | undefined): boolean => typeof v === 'string' && v.startsWith('v2')
 export type AlgorithmVersion = typeof ALGORITHM_VERSION
 
 export type RatioKey = 'R1' | 'R2' | 'R3' | 'R4' | 'R5'
@@ -48,6 +52,18 @@ export interface FaceConfig {
     symmetryPairs: Array<[number, number]>
     /** Titik kaku (tidak ikut bergerak saat bicara/senyum) untuk estimasi pose. */
     poseAnchors: number[]
+    /** Kontur wajah (FACE_OVAL MediaPipe) berurutan melingkar — untuk garis di halaman hasil. */
+    faceOval: number[]
+  }
+  /**
+   * Koreksi perspektif kamera. Selfie dekat membuat dahi/dagu (dekat kamera) tampak membesar
+   * dan sisi wajah (jauh) mengecil → wajah tampak ±20% lebih panjang pada jarak 30 cm.
+   * Tiap titik diskalakan (1 + Δz/f) terhadap titik pusat gambar, Δz = kedalaman relatif MediaPipe.
+   */
+  perspective: {
+    enabled: boolean
+    /** Focal length setara 35 mm yang diasumsikan bila tidak diketahui (kamera HP/webcam ±24–28 mm). */
+    focal35mm: number
   }
   /** Rata-rata (μ) & simpangan baku (σ) populasi tiap rasio. */
   population: Record<RatioKey, { mu: number; sigma: number }>
@@ -170,7 +186,15 @@ export const FACE_CONFIG: FaceConfig = {
       10, 151, 9, 168, 6, 197, 195, 5, 4, 1, 33, 133, 362, 263, 159, 386, 145, 374, 70, 300, 105, 334, 107, 336, 54, 284, 21,
       251, 234, 454, 127, 356, 116, 345, 50, 280, 129, 358,
     ],
+    faceOval: [
+      10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136,
+      172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109,
+    ],
   },
+
+  // Simulasi model kanonik: tanpa koreksi, R1 selfie 30 cm = 1,39 (z1 = +3,4 → Lonjong 100%);
+  // dengan koreksi (focal tepat) = 1,13; focal meleset −20%/+25% → 1,08/1,17.
+  perspective: { enabled: true, focal35mm: 26 }, // focal35mm: TODO: kalibrasi
 
   // μ dihitung dari wajah kanonik MediaPipe (src/lib/canonicalFace.json) memakai pipeline v2.
   // σ adalah nilai awal dari spesifikasi.

@@ -4,6 +4,7 @@ import {
   FaceAnalysisError,
   POSE_WARNING,
   analyzeFrames,
+  defaultFocalPx,
   levelFor,
   measureFace,
   normalizeToPercent,
@@ -14,7 +15,7 @@ import {
   type FrameInput,
   type Point,
 } from './faceAnalysis'
-import { FACE_CONFIG, type LevelV2, type ProportionKey } from './faceConfig'
+import { ALGORITHM_VERSION, FACE_CONFIG, type LevelV2, type ProportionKey } from './faceConfig'
 import type { FaceShape } from './types'
 
 // ---------------------------------------------------------------------------
@@ -52,7 +53,9 @@ const rotate = (yawDeg: number, pitchDeg = 0, rollDeg = 0): Transform => {
   }
 }
 const make = (...fs: Transform[]) => BASE.map((p) => fs.reduce((q, f) => f(q), p))
-const frame = (pts: Point[]): FrameInput => ({ faces: [pts], width: 1000, height: 1000 })
+/** Wajah sintetis dibuat tanpa perspektif → focalPx: Infinity (kamera ortografis). */
+const ORTHO = { focalPx: Infinity }
+const frame = (pts: Point[]): FrameInput => ({ faces: [pts], width: 1000, height: 1000, ...ORTHO })
 const analyze = (pts: Point[]) => analyzeFrames([frame(pts)], 'upload')
 const sum = (o: Record<string, number>) => Object.values(o).reduce((a, b) => a + b, 0)
 
@@ -81,7 +84,7 @@ describe('1. wajah kanonik MediaPipe', () => {
     expect(r.shape.primary).toBe('oval')
     Object.values(r.zScores).forEach((z) => expect(Math.abs(z)).toBeLessThan(0.05))
     expect(r.symmetry).toBeGreaterThanOrEqual(98)
-    expect(r.algorithmVersion).toBe('v2')
+    expect(r.algorithmVersion).toBe(ALGORITHM_VERSION)
     expect(r.pose.yaw).toBeCloseTo(0, 1)
   })
 
@@ -134,8 +137,8 @@ describe('3. asimetri buatan', () => {
 
 describe('4. pose', () => {
   it('yaw 10° lalu difrontalkan → rasio berbeda < 2% dan yaw terdeteksi ≈ 10°', () => {
-    const straight = measureFace(BASE, 1000, 1000)
-    const turned = measureFace(make(rotate(10)), 1000, 1000)
+    const straight = measureFace(BASE, 1000, 1000, ORTHO)
+    const turned = measureFace(make(rotate(10)), 1000, 1000, ORTHO)
     expect(Math.abs(Math.abs(turned.pose.yaw) - 10)).toBeLessThan(0.5)
     for (const k of ['R1', 'R2', 'R3', 'R4', 'R5'] as const) {
       expect(Math.abs(turned.ratios[k] / straight.ratios[k] - 1)).toBeLessThan(0.02)
@@ -143,8 +146,8 @@ describe('4. pose', () => {
   })
 
   it('pitch & roll terdeteksi dengan benar', () => {
-    expect(Math.abs(measureFace(make(rotate(0, 8)), 1000, 1000).pose.pitch)).toBeCloseTo(8, 0)
-    expect(Math.abs(measureFace(make(rotate(0, 0, 7)), 1000, 1000).pose.roll)).toBeCloseTo(7, 0)
+    expect(Math.abs(measureFace(make(rotate(0, 8)), 1000, 1000, ORTHO).pose.pitch)).toBeCloseTo(8, 0)
+    expect(Math.abs(measureFace(make(rotate(0, 0, 7)), 1000, 1000, ORTHO).pose.roll)).toBeCloseTo(7, 0)
   })
 
   it('menolak yaw > 12°, pitch > 12°, roll > 10°', () => {
@@ -162,8 +165,8 @@ describe('4. pose', () => {
   })
 
   it('menolak tanpa wajah, lebih dari satu wajah, dan wajah terlalu kecil', () => {
-    expect(() => analyzeFrames([{ faces: [], width: 1000, height: 1000 }], 'upload')).toThrow(FaceAnalysisError)
-    expect(() => analyzeFrames([{ faces: [BASE, BASE], width: 1000, height: 1000 }], 'upload')).toThrow(/lebih dari satu/)
+    expect(() => analyzeFrames([{ faces: [], width: 1000, height: 1000, ...ORTHO }], 'upload')).toThrow(FaceAnalysisError)
+    expect(() => analyzeFrames([{ faces: [BASE, BASE], width: 1000, height: 1000, ...ORTHO }], 'upload')).toThrow(/lebih dari satu/)
     const small = BASE.map((p) => ({ ...p, x: 0.5 + (p.x - 0.5) * 0.3, y: 0.5 + (p.y - 0.5) * 0.3, z: (p.z ?? 0) * 0.3 }))
     expect(() => analyze(small)).toThrow(/terlalu kecil/)
   })
@@ -194,8 +197,60 @@ describe('multi-frame (kamera)', () => {
   })
 
   it('mayoritas frame tanpa wajah → alasan terbanyak dilaporkan', () => {
-    const frames = [frame(BASE), ...Array.from({ length: 14 }, () => ({ faces: [], width: 1000, height: 1000 }))]
+    const frames = [frame(BASE), ...Array.from({ length: 14 }, () => ({ faces: [], width: 1000, height: 1000, ...ORTHO }))]
     expect(() => analyzeFrames(frames, 'camera')).toThrow(/tidak terdeteksi/)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 4b. Perspektif kamera (selfie dekat) — penyebab "semua orang Lonjong"
+// ---------------------------------------------------------------------------
+
+/**
+ * Proyeksikan wajah kanonik (dalam cm) dengan kamera perspektif sungguhan pada jarak D,
+ * lengkap dengan z relatif ala MediaPipe (skala ≈ x pada bidang wajah).
+ */
+function selfie(distanceCm: number, focalPx: number): Point[] {
+  const s = 0.4 / 15.33 // skala yang dipakai saat membuat canonicalFace.json
+  const cm = BASE.map((p) => ({ X: (p.x - 0.5) / s, Y: (0.5 - p.y) / s, Z: -(p.z ?? 0) / s }))
+  const zNose = Math.max(...cm.map((p) => p.Z))
+  return cm.map(({ X, Y, Z }) => {
+    const depth = distanceCm + zNose - Z
+    return { x: (500 + (focalPx * X) / depth) / 1000, y: (500 - (focalPx * Y) / depth) / 1000, z: (-Z * focalPx) / distanceCm / 1000 }
+  })
+}
+
+describe('4b. koreksi perspektif selfie', () => {
+  const f = defaultFocalPx(1000, 1000) // kamera setara 26 mm
+  const canonicalR1 = measureFace(BASE, 1000, 1000, ORTHO).ratios.R1
+
+  it('tanpa koreksi, selfie 30 cm membuat wajah rata-rata terbaca Lonjong (bug lama)', () => {
+    const r = analyzeFrames([{ faces: [selfie(30, f)], width: 1000, height: 1000, focalPx: Infinity }], 'upload')
+    console.log(`[perspektif] tanpa koreksi: R1=${r.ratios.R1}, ${r.shape.label} ${r.shape.percentages[r.shape.primary]}%`)
+    expect(r.ratios.R1).toBeGreaterThan(1.3)
+    expect(r.shape.primary).toBe('oblong')
+  })
+
+  it.each([25, 30, 45])('dengan koreksi, selfie %i cm kembali Oval dan R1 ≈ wajah asli (< 4%)', (d) => {
+    const r = analyzeFrames([{ faces: [selfie(d, f)], width: 1000, height: 1000 }], 'upload') // focal default
+    console.log(`[perspektif] ${d} cm terkoreksi: R1=${r.ratios.R1}, ${r.shape.label} ${r.shape.percentages[r.shape.primary]}%`)
+    expect(Math.abs(r.ratios.R1 / canonicalR1 - 1)).toBeLessThan(0.04)
+    expect(r.shape.primary).toBe('oval')
+    expect(r.rawMetrics.perspective.applied).toBe(true)
+  })
+
+  it('tetap tidak Lonjong walau perkiraan focal length meleset −20% / +25%', () => {
+    for (const k of [0.8, 1.25]) {
+      const r = analyzeFrames([{ faces: [selfie(30, f)], width: 1000, height: 1000, focalPx: f * k }], 'upload')
+      expect(r.shape.primary).not.toBe('oblong')
+    }
+  })
+
+  it('menyimpan garis wajah (overlay) untuk ditampilkan di atas foto', () => {
+    const r = analyze(BASE)
+    expect(r.rawMetrics.overlay?.contour).toHaveLength(36)
+    expect(r.rawMetrics.overlay?.aspect).toBe(1)
+    expect(r.rawMetrics.overlay?.points.top[1]).toBeLessThan(r.rawMetrics.overlay!.points.chin[1])
   })
 })
 

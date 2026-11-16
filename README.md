@@ -197,11 +197,11 @@ scripts/        seed-hairstyles.ts, test-rls.ts
 supabase/migrations/001_init.sql
 ```
 
-## Cara kerja analisis wajah (v2 — "Jujur & Terkalibrasi")
+## Cara kerja analisis wajah (v2.1 — "Jujur & Terkalibrasi")
 
-Semua konstanta ada di [`src/lib/faceConfig.ts`](src/lib/faceConfig.ts); logika murni di [`src/lib/faceAnalysis.ts`](src/lib/faceAnalysis.ts). Setiap hasil disimpan bersama `algorithm_version = "v2"` dan `raw_metrics`.
+Semua konstanta ada di [`src/lib/faceConfig.ts`](src/lib/faceConfig.ts); logika murni di [`src/lib/faceAnalysis.ts`](src/lib/faceAnalysis.ts). Setiap hasil disimpan bersama `algorithm_version` (saat ini `"v2.1"`) dan `raw_metrics`.
 
-0. **Pose & satuan** — landmark → koordinat 3D (`x·W, y·H, z·W`) → rotasi kepala diestimasi dengan menyelaraskan titik-titik kaku ke model kanonik MediaPipe (metode kuaternion Horn) → wajah **difrontalkan** (invers rotasi) → semua jarak dibagi **IOD** (jarak pusat iris 468↔473). Dari kamera diambil **15 frame dalam ±1 detik**; tiap metrik = **median** antar-frame, simpangan bakunya menjadi ketidakpastian. Bila σ(R1) > 0,04 → "Wajah bergerak".
+0. **Perspektif, pose & satuan** — landmark → koordinat 3D (`x·W, y·H, z·W`) → **koreksi perspektif kamera**: selfie dekat membuat dahi & dagu (dekat lensa) tampak membesar dan sisi wajah mengecil, sehingga wajah terlihat ±20% lebih panjang pada jarak 30 cm (v2 awal membaca hampir semua orang Lonjong). Tiap titik diskalakan `(1 + Δz/f)` terhadap pusat gambar; f diperkirakan dari asumsi lensa setara 26 mm (`perspective.focal35mm`) → rotasi kepala diestimasi dengan menyelaraskan titik-titik kaku ke model kanonik MediaPipe (metode kuaternion Horn) → wajah **difrontalkan** (invers rotasi) → semua jarak dibagi **IOD** (jarak pusat iris 468↔473). Dari kamera diambil **15 frame dalam ±1 detik**; tiap metrik = **median** antar-frame, simpangan bakunya menjadi ketidakpastian. Bila σ(R1) > 0,04 → "Wajah bergerak".
 1. **Fitur** — R1 tinggi/lebar pipi (tanpa ×1,2), R2 dahi/pipi, R3 rahang/pipi, R4 dagu/rahang, R5 sudut rahang (°).
 2. **z-score** — `z = (R − μ) / σ` dengan μ dari wajah kanonik MediaPipe.
 3. **Bentuk wajah** — keanggotaan berbasis ciri (sigmoid pada z-score; mis. Lonjong = s(z1 − 1)), dinormalisasi jadi persen (sisa terbesar, total 100). **Keyakinan** dari selisih peringkat 1–2 (≥25 tinggi, 10–24 sedang, <10 rendah → label "Kombinasi A–B").
@@ -209,14 +209,15 @@ Semua konstanta ada di [`src/lib/faceConfig.ts`](src/lib/faceConfig.ts); logika 
 5. **Proporsi** — 6 rasio dari titik terdeteksi (tengah:bawah wajah, bibir atas:bawah+dagu, jarak antar mata:lebar mata, lebar hidung:jarak mata, lebar mulut:hidung, panjang:lebar), `s = 100·e^(−½((x−ideal)/σ)²)`, dirata-rata.
 6. **Skor Keseimbangan Proporsi** = 0,5·Simetri + 0,5·Proporsi (rentang penuh 0–100, ditampilkan "82 ± 3"). Level: **Sempurna** (≥95 dan simetri & proporsi ≥92), **S** ≥88, **A** ≥78, **B** ≥62, **C** ≥45, **D** <45. Skor ini mengukur geometri, **bukan** tingkat ketampanan.
 7. **Validasi** — tolak bila jumlah wajah ≠ 1, wajah < 18% lebar foto, yaw/pitch > 12°, roll > 10°. Sudut 6–12° tetap diproses dengan peringatan dan keyakinan diturunkan satu tingkat.
-8. **Kecocokan gaya rambut (absolut)** — `round(100 × (0,60·M_wajah + 0,25·M_rambut + 0,15·M_pref))`; gaya yang memang kurang cocok boleh tampil 40–55%.
+8. **Garis wajah di foto** — kontur wajah (36 titik tepi), bentuk acuan tipe wajah, garis lebar dahi/tulang pipi/rahang/dagu beserta angkanya, dan sudut rahang digambar di atas selfie pada halaman hasil (disimpan di `raw_metrics.overlay`).
+9. **Kecocokan gaya rambut (absolut)** — `round(100 × (0,60·M_wajah + 0,25·M_rambut + 0,15·M_pref))`; gaya yang memang kurang cocok boleh tampil 40–55%.
 
 ### Kalibrasi
 
-Nilai bertanda `TODO: kalibrasi` di `faceConfig.ts` (σ R1–R5, A_med, σ proporsi, ketidakpastian 1 foto, `ovalSpread`) masih sementara. Setelah terkumpul banyak hasil v2 nyata (disarankan ≥ 200 wajah berbeda):
+Nilai bertanda `TODO: kalibrasi` di `faceConfig.ts` (σ R1–R5, A_med, σ proporsi, ketidakpastian 1 foto, `ovalSpread`, `perspective.focal35mm`) masih sementara. Setelah terkumpul banyak hasil v2 nyata (disarankan ≥ 200 wajah berbeda):
 
 1. Panel admin → **Analisis** → **Export data kalibrasi** (CSV `raw_metrics` semua hasil v2).
-2. `npm run calibrate -- ./cukurai-kalibrasi-v2-YYYY-MM-DD.csv`
+2. `npm run calibrate -- ./cukurai-kalibrasi-v2.1-YYYY-MM-DD.csv` (hanya hasil versi rumus saat ini yang diekspor)
 3. Script mencetak usulan μ/σ, A_med, σ proporsi (RMS ke ideal), sebaran level vs target (≈5% S+, 20% A, 45% B, 25% C, 5% D) dan ambang level baru. Script **tidak** mengubah file; salin nilainya secara manual, jalankan `npm test`, lalu pertimbangkan menaikkan `ALGORITHM_VERSION`.
 
 ## Asumsi & keputusan
@@ -224,6 +225,7 @@ Nilai bertanda `TODO: kalibrasi` di `faceConfig.ts` (σ R1–R5, A_med, σ propo
 - **Rumus v1 → v2**: rumus lama (profil terdekat + softmax, tinggi ×1,2, skor dibatasi 60–98, kecocokan 86–98%) diganti v2 di atas. Hasil lama tetap tersimpan dan ditandai "versi lama (v1)" di halaman hasil.
 - **Koreksi indeks landmark v2** (diverifikasi pada mesh kanonik): sepertiga tengah wajah memakai glabella P9 (bukan P168); sudut mata untuk proporsi memakai 130/359 & 243/463 (ujung canthus, bukan 33/263 & 133/362 yang ada di garis kelopak); lebar hidung memakai alare 129/358 (titik cuping terluar). Tanpa koreksi ini wajah rata-rata mendapat skor proporsi sangat rendah.
 - **Pose** diestimasi dengan penyelarasan Procrustes ke model kanonik langsung di koordinat landmark (bisa diuji unit test). Matrix pose bawaan MediaPipe tetap diaktifkan dan dicatat di `raw_metrics.poseMediapipe` untuk verifikasi, karena memakai sistem koordinat kamera metrik yang berbeda.
+- **Foto upload yang sudah di-crop** membuat perkiraan focal length terlalu kecil sehingga koreksi perspektif berlebihan; gunakan foto utuh atau scan lewat kamera.
 - **`ovalSpread = 0,85`** (spesifikasi 1,0): dengan 1,0 simulasi 20.000 wajah acak memberi Oval 57,6% (> target 55%).
 - **Kolom tambahan `profiles.email`** (disalin otomatis oleh trigger) agar admin bisa mencari pengguna berdasarkan email.
 - Field rambut (jenis, ketebalan, panjang, minimal satu gaya) dibuat **wajib** di onboarding karena dipakai untuk menyaring rekomendasi. No. WhatsApp opsional.

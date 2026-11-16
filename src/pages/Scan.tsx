@@ -1,7 +1,7 @@
 import { Camera, CameraOff, ImageUp, Lightbulb, RefreshCw, ShieldCheck, SwitchCamera } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'react'
 import { Link } from 'react-router-dom'
-import AnalyzingScreen from '../components/AnalyzingScreen'
+import AnalyzingScreen, { type CameraFrame } from '../components/AnalyzingScreen'
 import { EmptyState, ErrorBox, PageHeader, Spinner } from '../components/ui'
 import { useAuth } from '../hooks/useAuth'
 import { FACE_CONFIG } from '../lib/faceConfig'
@@ -20,7 +20,7 @@ export default function Scan() {
   const { profile } = useAuth()
   const [photo, setPhoto] = useState<CompressedImage | null>(null)
   /** Frame-frame kamera untuk analisis multi-frame (kosong = foto upload). */
-  const [frames, setFrames] = useState<HTMLCanvasElement[]>([])
+  const [frames, setFrames] = useState<CameraFrame[]>([])
   /** Progres perekaman multi-frame (null = tidak sedang merekam). */
   const [capturing, setCapturing] = useState<number | null>(null)
   const [cameraOn, setCameraOn] = useState(false)
@@ -97,7 +97,7 @@ export default function Scan() {
   }, [cameraOn])
 
   /** Ambil satu frame video yang dipotong 4:5 di tengah (sesuai panduan oval). */
-  const grabFrame = (video: HTMLVideoElement, maxSize: number): HTMLCanvasElement | null => {
+  const grabFrame = (video: HTMLVideoElement, maxSize: number): CameraFrame | null => {
     const vw = video.videoWidth
     const vh = video.videoHeight
     const targetRatio = 4 / 5
@@ -119,7 +119,9 @@ export default function Scan() {
       ctx.scale(-1, 1)
     }
     ctx.drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height)
-    return canvas
+    // Focal length dihitung dari resolusi video ASLI (sebelum dipotong), lalu ikut diskalakan
+    const focalVideo = (FACE_CONFIG.perspective.focal35mm / 36) * Math.max(vw, vh)
+    return { canvas, focalPx: focalVideo * scale }
   }
 
   /** Rekam ±1 detik (15 frame) agar hasil = median beberapa frame, bukan satu jepretan. */
@@ -134,7 +136,7 @@ export default function Scan() {
     try {
       const main = grabFrame(video, 4096)
       if (!main) throw new Error('Browser tidak mendukung canvas.')
-      const collected: HTMLCanvasElement[] = []
+      const collected: CameraFrame[] = []
       setCapturing(0)
       for (let i = 0; i < cameraFrames; i++) {
         const f = grabFrame(video, 720)
@@ -142,7 +144,7 @@ export default function Scan() {
         setCapturing(i + 1)
         if (i < cameraFrames - 1) await new Promise((r) => setTimeout(r, cameraDurationMs / (cameraFrames - 1)))
       }
-      const img = await compressImage(main)
+      const img = await compressImage(main.canvas)
       stopCamera()
       setFrames(collected)
       setPhoto(img)
