@@ -1,3 +1,4 @@
+/* eslint-disable react-refresh/only-export-components -- file ini sengaja mengekspor komponen bersama helper/hook-nya */
 import type { Session, User } from '@supabase/supabase-js'
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { friendlyError, isSupabaseConfigured, supabase } from '../lib/supabase'

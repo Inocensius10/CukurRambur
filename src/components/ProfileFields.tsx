@@ -1,3 +1,4 @@
+/* eslint-disable react-refresh/only-export-components -- file ini sengaja mengekspor komponen bersama helper/hook-nya */
 import {
   GENDER_LABEL,
   GENDERS,

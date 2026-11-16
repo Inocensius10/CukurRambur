@@ -4,6 +4,7 @@ import { Link } from 'react-router-dom'
 import AnalyzingScreen from '../components/AnalyzingScreen'
 import { EmptyState, ErrorBox, PageHeader, Spinner } from '../components/ui'
 import { useAuth } from '../hooks/useAuth'
+import { FACE_CONFIG } from '../lib/faceConfig'
 import { loadFaceLandmarker } from '../lib/faceDetector'
 import { compressImage, type CompressedImage } from '../lib/image'
 
@@ -12,11 +13,16 @@ const TIPS = [
   'Rapikan rambut dari dahi agar garis wajah terlihat.',
   'Gunakan cahaya terang & merata, hindari bayangan keras.',
   'Lepas kacamata/masker dan pastikan hanya ada satu wajah.',
+  'Saat menekan Ambil Foto, tahan kepala diam ±1 detik.',
 ]
 
 export default function Scan() {
   const { profile } = useAuth()
   const [photo, setPhoto] = useState<CompressedImage | null>(null)
+  /** Frame-frame kamera untuk analisis multi-frame (kosong = foto upload). */
+  const [frames, setFrames] = useState<HTMLCanvasElement[]>([])
+  /** Progres perekaman multi-frame (null = tidak sedang merekam). */
+  const [capturing, setCapturing] = useState<number | null>(null)
   const [cameraOn, setCameraOn] = useState(false)
   const [cameraStarting, setCameraStarting] = useState(false)
   const [cameraError, setCameraError] = useState<string | null>(null)
@@ -90,13 +96,8 @@ export default function Scan() {
     }
   }, [cameraOn])
 
-  const capture = async () => {
-    const video = videoRef.current
-    if (!video || !video.videoWidth) {
-      setError('Kamera belum siap. Tunggu sebentar lalu coba lagi.')
-      return
-    }
-    // Potong ke rasio 4:5 di tengah (sesuai panduan oval)
+  /** Ambil satu frame video yang dipotong 4:5 di tengah (sesuai panduan oval). */
+  const grabFrame = (video: HTMLVideoElement, maxSize: number): HTMLCanvasElement | null => {
     const vw = video.videoWidth
     const vh = video.videoHeight
     const targetRatio = 4 / 5
@@ -106,23 +107,49 @@ export default function Scan() {
     else sh = Math.round(vw / targetRatio)
     const sx = Math.round((vw - sw) / 2)
     const sy = Math.round((vh - sh) / 2)
+    const scale = Math.min(1, maxSize / Math.max(sw, sh))
     const canvas = document.createElement('canvas')
-    canvas.width = sw
-    canvas.height = sh
+    canvas.width = Math.round(sw * scale)
+    canvas.height = Math.round(sh * scale)
     const ctx = canvas.getContext('2d')
-    if (!ctx) return
+    if (!ctx) return null
     if (facing === 'user') {
       // Cerminkan agar sama dengan yang terlihat di layar
-      ctx.translate(sw, 0)
+      ctx.translate(canvas.width, 0)
       ctx.scale(-1, 1)
     }
-    ctx.drawImage(video, sx, sy, sw, sh, 0, 0, sw, sh)
+    ctx.drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height)
+    return canvas
+  }
+
+  /** Rekam ±1 detik (15 frame) agar hasil = median beberapa frame, bukan satu jepretan. */
+  const capture = async () => {
+    const video = videoRef.current
+    if (!video || !video.videoWidth) {
+      setError('Kamera belum siap. Tunggu sebentar lalu coba lagi.')
+      return
+    }
+    setError(null)
+    const { cameraFrames, cameraDurationMs } = FACE_CONFIG.multiFrame
     try {
-      const img = await compressImage(canvas)
+      const main = grabFrame(video, 4096)
+      if (!main) throw new Error('Browser tidak mendukung canvas.')
+      const collected: HTMLCanvasElement[] = []
+      setCapturing(0)
+      for (let i = 0; i < cameraFrames; i++) {
+        const f = grabFrame(video, 720)
+        if (f) collected.push(f)
+        setCapturing(i + 1)
+        if (i < cameraFrames - 1) await new Promise((r) => setTimeout(r, cameraDurationMs / (cameraFrames - 1)))
+      }
+      const img = await compressImage(main)
       stopCamera()
+      setFrames(collected)
       setPhoto(img)
     } catch (err) {
       setError((err as Error).message)
+    } finally {
+      setCapturing(null)
     }
   }
 
@@ -139,6 +166,7 @@ export default function Scan() {
     try {
       const img = await compressImage(file)
       stopCamera()
+      setFrames([])
       setPhoto(img)
     } catch (err) {
       setError((err as Error).message || 'Gambar tidak dapat dibaca.')
@@ -148,6 +176,7 @@ export default function Scan() {
   }
 
   const reset = useCallback(() => {
+    setFrames([])
     setPhoto((p) => {
       if (p) URL.revokeObjectURL(p.url)
       return null
@@ -169,7 +198,7 @@ export default function Scan() {
     )
   }
 
-  if (photo) return <AnalyzingScreen photo={photo} onRetake={reset} />
+  if (photo) return <AnalyzingScreen photo={photo} frames={frames} onRetake={reset} />
 
   return (
     <div className="mx-auto max-w-xl">
@@ -200,6 +229,11 @@ export default function Scan() {
             <p className="max-w-xs text-sm text-ink-400">{cameraError ?? 'Aktifkan kamera depan untuk selfie, atau unggah foto dari galeri.'}</p>
           </div>
         )}
+        {capturing !== null && (
+          <div className="absolute inset-x-0 top-4 mx-auto w-fit rounded-full bg-ink-900/85 px-4 py-2 text-sm font-medium text-gold-300 backdrop-blur">
+            Tahan posisi… {Math.round((capturing / FACE_CONFIG.multiFrame.cameraFrames) * 100)}%
+          </div>
+        )}
         {(cameraStarting || processingFile) && (
           <div className="absolute inset-0 grid place-items-center bg-ink-900/70">
             <Spinner className="h-8 w-8" />
@@ -215,8 +249,8 @@ export default function Scan() {
             <button className="btn btn-secondary" onClick={() => startCamera(facing === 'user' ? 'environment' : 'user')} title="Ganti kamera">
               <SwitchCamera className="h-5 w-5" />
             </button>
-            <button className="btn btn-primary btn-lg flex-1 animate-pulse-ring" onClick={capture}>
-              <Camera className="h-5 w-5" /> Ambil Foto
+            <button className="btn btn-primary btn-lg flex-1 animate-pulse-ring" onClick={capture} disabled={capturing !== null}>
+              <Camera className="h-5 w-5" /> {capturing !== null ? 'Merekam…' : 'Ambil Foto'}
             </button>
             <button className="btn btn-secondary" onClick={stopCamera} title="Matikan kamera">
               <CameraOff className="h-5 w-5" />

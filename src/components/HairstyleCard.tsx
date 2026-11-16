@@ -50,13 +50,17 @@ export default function HairstyleCard({
       <div className="relative">
         <HairstyleImage hairstyle={hairstyle} className={`aspect-[4/5] ${bad ? 'opacity-70 grayscale-[40%]' : ''} ${variant === 'recommended' ? 'animate-render' : ''}`} />
         {match !== undefined && !bad && (
-          <span className="badge absolute left-3 top-3 bg-gold-400 text-ink-900 shadow-lg">
+          <span
+            className={`badge absolute left-3 top-3 shadow-lg ${
+              match >= 80 ? 'bg-gold-400 text-ink-900' : match >= 60 ? 'bg-white/90 text-ink-900' : 'bg-ink-700/90 text-ink-300'
+            }`}
+          >
             <Sparkles className="h-3 w-3" /> Kecocokan {match}%
           </span>
         )}
         {bad && (
           <span className="badge absolute left-3 top-3 bg-red-500/90 text-white">
-            <XCircle className="h-3 w-3" /> Kurang Cocok
+            <XCircle className="h-3 w-3" /> Kurang Cocok{match !== undefined && match > 0 ? ` · ${match}%` : ''}
           </span>
         )}
         {onToggleFavorite && (

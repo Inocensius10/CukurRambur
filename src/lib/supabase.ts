@@ -75,6 +75,13 @@ export function friendlyError(err: unknown): string {
   if (m.includes('failed to fetch') || m.includes('network')) return 'Tidak dapat terhubung ke server. Periksa koneksi internet Anda.'
   if (m.includes('row-level security') || m.includes('permission denied') || m.includes('42501'))
     return 'Akses ditolak. Anda tidak memiliki izin untuk tindakan ini.'
+  if (
+    m.includes('algorithm_version') ||
+    m.includes('raw_metrics') ||
+    m.includes("'confidence' column") ||
+    m.includes('analyses_level_check')
+  )
+    return 'Database belum diperbarui untuk rumus v2. Jalankan supabase/migrations/002_face_v2.sql di SQL Editor Supabase.'
   if (m.includes('relation') && m.includes('does not exist'))
     return 'Tabel database belum dibuat. Jalankan supabase/migrations/001_init.sql di SQL Editor.'
   if (m.includes('bucket not found')) return 'Bucket storage belum dibuat. Jalankan file migrasi SQL terlebih dahulu.'

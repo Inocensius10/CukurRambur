@@ -2,8 +2,9 @@ import { Camera, Check, Loader2, ScanFace } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../hooks/useAuth'
-import { analyzeFaces, FaceAnalysisError, type Point } from '../lib/faceAnalysis'
-import { detectFaceLandmarks } from '../lib/faceDetector'
+import { analyzeFrames, FaceAnalysisError, type FrameInput, type Point } from '../lib/faceAnalysis'
+import { ALGORITHM_VERSION } from '../lib/faceConfig'
+import { detectFrame } from '../lib/faceDetector'
 import { loadImage, type CompressedImage } from '../lib/image'
 import { recommendHairstyles } from '../lib/recommend'
 import { SELFIE_BUCKET, friendlyError, supabase } from '../lib/supabase'
@@ -20,7 +21,16 @@ const STEPS = [
 ]
 const MIN_DURATION = 4800 // ms — total animasi ±4–5 detik
 
-export default function AnalyzingScreen({ photo, onRetake }: { photo: CompressedImage; onRetake: () => void }) {
+export default function AnalyzingScreen({
+  photo,
+  frames = [],
+  onRetake,
+}: {
+  photo: CompressedImage
+  /** Frame kamera (multi-frame). Kosong = foto upload (1 frame). */
+  frames?: HTMLCanvasElement[]
+  onRetake: () => void
+}) {
   const { user, profile } = useAuth()
   const navigate = useNavigate()
   const [landmarks, setLandmarks] = useState<Point[] | null>(null)
@@ -55,11 +65,21 @@ export default function AnalyzingScreen({ photo, onRetake }: { photo: Compressed
     ;(async () => {
       let uploadedPath: string | null = null
       try {
-        // 1. Deteksi & analisis wajah (di browser)
-        const img = await loadImage(photo.url)
-        const faces = await detectFaceLandmarks(img)
-        if (faces.length >= 1) setLandmarks(faces[0])
-        const result = analyzeFaces(faces, photo.width, photo.height)
+        // 1. Deteksi & analisis wajah (di browser) — multi-frame bila dari kamera
+        const source = frames.length > 0 ? 'camera' : 'upload'
+        const inputs: FrameInput[] = []
+        if (source === 'camera') {
+          for (const f of frames) {
+            const input = await detectFrame(f)
+            inputs.push(input)
+            if (input.faces.length === 1) setLandmarks((prev) => prev ?? input.faces[0])
+          }
+        } else {
+          const input = await detectFrame(await loadImage(photo.url))
+          inputs.push(input)
+          if (input.faces.length >= 1) setLandmarks(input.faces[0])
+        }
+        const result = analyzeFrames(inputs, source)
 
         // 2. Upload foto & ambil galeri (paralel)
         const path = `${user.id}/${Date.now()}.jpg`
@@ -72,7 +92,7 @@ export default function AnalyzingScreen({ photo, onRetake }: { photo: Compressed
         if (styles.error) throw styles.error
 
         // 3. Rekomendasi
-        const recs = recommendHairstyles((styles.data ?? []) as Hairstyle[], result.shapeScores, profile)
+        const recs = recommendHairstyles((styles.data ?? []) as Hairstyle[], result.shape.percentages, profile)
 
         // Tunggu animasi minimal selesai agar efek "generate" terasa
         const wait = MIN_DURATION - (performance.now() - startedAt)
@@ -88,14 +108,17 @@ export default function AnalyzingScreen({ photo, onRetake }: { photo: Compressed
           .insert({
             user_id: user.id,
             photo_path: path,
-            face_shape: result.faceShape,
-            shape_scores: result.shapeScores,
-            face_score: result.faceScore,
-            symmetry_score: result.symmetryScore,
-            proportion_score: result.proportionScore,
+            face_shape: result.shape.primary,
+            shape_scores: result.shape.percentages,
+            face_score: result.balanceScore,
+            symmetry_score: result.symmetry,
+            proportion_score: result.proportion,
             level: result.level,
             measurements: result.measurements,
             recommended_ids: recs.map((r) => r.hairstyle.id),
+            algorithm_version: ALGORITHM_VERSION,
+            raw_metrics: result.rawMetrics,
+            confidence: result.shape.confidence,
           })
           .select('id')
           .single()
@@ -115,7 +138,7 @@ export default function AnalyzingScreen({ photo, onRetake }: { photo: Compressed
         }
       }
     })()
-  }, [user, profile, photo, navigate])
+  }, [user, profile, photo, frames, navigate])
 
   const timeProgress = Math.min(1, elapsed / MIN_DURATION)
   const progress = done ? 1 : Math.min(timeProgress, 0.95)

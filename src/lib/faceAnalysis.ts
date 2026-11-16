@@ -1,280 +1,150 @@
 /**
- * Logika analisis wajah CukurAI (fungsi murni — tanpa DOM, mudah dites).
+ * Analisis wajah CukurAI — v2 "Jujur & Terkalibrasi".
  *
- * Input: 478 landmark MediaPipe Face Landmarker (koordinat dinormalisasi 0..1)
- * yang dikalikan dengan ukuran gambar agar menjadi piksel.
+ * Fungsi murni (tanpa DOM, tanpa angka acak) sehingga mudah dites.
+ * Semua konstanta ada di ./faceConfig.ts.
  *
- * Catatan kalibrasi (diukur dari canonical_face_model.obj MediaPipe = "wajah rata-rata"):
- *   - Titik 10 berada di dahi atas, BUKAN garis rambut. Sepertiga atas wajah
- *     (10 → glabella) hanya ±48% dari sepertiga tengah. Karena itu tinggi wajah
- *     dikalikan FACE_HEIGHT_CALIBRATION (≈1.2) untuk memperkirakan garis rambut.
- *   - Lebar dahi 54↔284 ≈ 0.82 × lebar pipi dan rahang 172↔397 ≈ 0.78 × lebar pipi
- *     pada wajah rata-rata, sehingga profil R2/R3 di bawah sudah disesuaikan
- *     ("ruang landmark"), bukan angka antropometri mentah.
+ * Alur:
+ *  0. Landmark → koordinat metrik 3D (x·W, y·H, z·W) → estimasi pose (penyelarasan
+ *     Procrustes/Horn ke model kanonik MediaPipe) → frontalisasi (invers rotasi)
+ *     → satuan IOD (jarak pusat iris).
+ *  1. Fitur R1–R5.  2. z-score populasi.  3. Keanggotaan bentuk berbasis ciri.
+ *  4. Simetri metode cermin.  5. Proporsi dari titik terdeteksi.  6. Skor & level.
+ *  7. Validasi pose.  Multi-frame: median tiap metrik + simpangan baku antar-frame.
  */
-import type { FaceShape, Level, Measurements, ShapeScores } from './types'
+import canonicalFace from './canonicalFace.json'
+import { FACE_SHAPE_LABEL } from './constants'
+import {
+  ALGORITHM_VERSION,
+  FACE_CONFIG,
+  FACE_SHAPE_ORDER,
+  type Confidence,
+  type FaceConfig,
+  type LevelV2,
+  type ProportionKey,
+  type RatioKey,
+} from './faceConfig'
+import type { FaceShape, Measurements, ShapeScores } from './types'
+
+// ---------------------------------------------------------------------------
+// Tipe
+// ---------------------------------------------------------------------------
 
 export interface Point {
   x: number
   y: number
   z?: number
 }
-
-/** Indeks landmark MediaPipe yang dipakai (sisi A = kiri gambar, sisi B = kanan gambar). */
-export const LM = {
-  top: 10, // dahi atas (garis tengah)
-  chin: 152, // ujung dagu
-  glabella: 9, // di antara alis
-  subnasale: 2, // bawah hidung
-  noseTip: 1,
-  foreheadA: 54, // lebar dahi (alternatif: 103 ↔ 332)
-  foreheadB: 284,
-  cheekA: 234, // lebar tulang pipi (titik terluar wajah)
-  cheekB: 454,
-  jawA: 172, // lebar rahang (alternatif: 58 ↔ 288)
-  jawB: 397,
-  chinA: 148, // lebar dagu
-  chinB: 377,
-  eyeOuterA: 33,
-  eyeOuterB: 263,
-} as const
-
-/** Pasangan titik kiri-kanan untuk menghitung simetri. */
-export const SYMMETRY_PAIRS: Array<[number, number]> = [
-  [33, 263], // sudut luar mata
-  [133, 362], // sudut dalam mata
-  [105, 334], // alis
-  [70, 300], // ujung alis
-  [54, 284], // dahi
-  [234, 454], // pipi
-  [48, 278], // cuping hidung
-  [61, 291], // sudut bibir
-  [172, 397], // rahang
-  [148, 377], // dagu
-  [93, 323], // pipi bawah
-]
-
-/** Perkiraan rasio (tinggi garis rambut→dagu) / (titik 10→dagu). */
-export const FACE_HEIGHT_CALIBRATION = 1.2
-
-export interface Ratios {
-  R1: number // tinggi / lebar pipi
-  R2: number // lebar dahi / lebar pipi
-  R3: number // lebar rahang / lebar pipi
-  R4: number // lebar dagu / lebar rahang
+export interface Vec3 {
+  x: number
+  y: number
+  z: number
+}
+export type Mat3 = [[number, number, number], [number, number, number], [number, number, number]]
+export interface Pose {
+  yaw: number
+  pitch: number
+  roll: number
 }
 
-/** Profil ideal tiap bentuk wajah — ubah di sini untuk mengkalibrasi. */
-export const SHAPE_PROFILES: Record<FaceShape, Ratios> = {
-  oval: { R1: 1.45, R2: 0.82, R3: 0.775, R4: 0.22 },
-  round: { R1: 1.15, R2: 0.82, R3: 0.855, R4: 0.24 },
-  square: { R1: 1.2, R2: 0.87, R3: 0.925, R4: 0.27 },
-  heart: { R1: 1.35, R2: 0.92, R3: 0.695, R4: 0.17 },
-  oblong: { R1: 1.65, R2: 0.84, R3: 0.825, R4: 0.22 },
-  diamond: { R1: 1.4, R2: 0.7, R3: 0.725, R4: 0.18 },
+export type Ratios = Record<RatioKey, number>
+export type ZScores = { z1: number; z2: number; z3: number; z4: number; z5: number }
+export type ProportionValues = Record<ProportionKey, number>
+
+/** Hasil pengukuran satu frame (sebelum dinilai). */
+export interface FrameMetrics {
+  ratios: Ratios
+  /** Rata-rata jarak cermin kiri-kanan dalam satuan IOD. */
+  aSymmetry: number
+  proportions: ProportionValues
+  pose: Pose
+  /** Pose dari facial transformation matrix MediaPipe (hanya dicatat untuk verifikasi). */
+  poseMediapipe: Pose | null
+  /** Lebar/tinggi dalam satuan IOD. */
+  widths: { faceHeight: number; foreheadWidth: number; cheekboneWidth: number; jawWidth: number; chinWidth: number }
+  faceWidthRatio: number
 }
 
-/** Bobot tiap rasio pada jarak Euclidean berbobot. */
-export const RATIO_WEIGHTS: Ratios = { R1: 1, R2: 1.2, R3: 1.2, R4: 0.5 }
-
-/** Ketajaman softmax: makin besar, persentase makin terpusat ke satu bentuk. */
-export const SOFTMAX_K = 14
-
-/** Batas level (skor minimal). */
-export const LEVEL_THRESHOLDS: Array<[Level, number]> = [
-  ['S', 90],
-  ['A', 80],
-  ['B', 70],
-  ['C', 0],
-]
-
-/** Rentang tampilan skor wajah agar hasil prototype tidak terlalu rendah. */
-export const DISPLAY_SCORE_MIN = 60
-export const DISPLAY_SCORE_MAX = 98
-
-/** Batas validasi pose. */
-export const POSE_LIMITS = {
-  /** |posisi hidung relatif terhadap tengah pipi| / lebar pipi */
-  maxYawOffset: 0.1,
-  /** Kemiringan garis mata (derajat) */
-  maxRollDeg: 15,
-  /** Lebar wajah minimal relatif terhadap lebar gambar */
-  minFaceWidthRatio: 0.18,
+/** Metrik inti yang cukup untuk menghitung semua skor (juga dipakai scripts/calibrate.ts). */
+export interface CoreMetrics {
+  ratios: Ratios
+  aSymmetry: number
+  proportions: ProportionValues
 }
 
-// ---------------------------------------------------------------------------
-// Utilitas
-// ---------------------------------------------------------------------------
-
-export const dist = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y)
-const clamp = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v))
-const round2 = (v: number) => Math.round(v * 1000) / 1000
-
-export function toPixels(landmarks: Point[], width: number, height: number): Point[] {
-  return landmarks.map((p) => ({ x: p.x * width, y: p.y * height, z: (p.z ?? 0) * width }))
+export interface ScoredMetrics {
+  zScores: ZScores
+  percentages: ShapeScores
+  ranked: FaceShape[]
+  gap: number
+  symmetry: number
+  proportion: number
+  proportionDetails: Record<ProportionKey, { value: number; score: number }>
+  balanceScore: number
+  level: LevelV2
 }
 
-/**
- * Bulatkan persentase agar totalnya tepat 100 (metode sisa terbesar).
- */
-export function normalizeToPercent<K extends string>(values: Record<K, number>): Record<K, number> {
-  const keys = Object.keys(values) as K[]
-  const total = keys.reduce((s, k) => s + Math.max(0, values[k]), 0)
-  if (total <= 0) {
-    const even = Math.floor(100 / keys.length)
-    const out = {} as Record<K, number>
-    keys.forEach((k, i) => (out[k] = even + (i < 100 - even * keys.length ? 1 : 0)))
-    return out
-  }
-  const raw = keys.map((k) => ({ k, v: (Math.max(0, values[k]) / total) * 100 }))
-  const floored = raw.map((r) => ({ ...r, f: Math.floor(r.v), rem: r.v - Math.floor(r.v) }))
-  let remaining = 100 - floored.reduce((s, r) => s + r.f, 0)
-  floored
-    .slice()
-    .sort((a, b) => b.rem - a.rem)
-    .forEach((r) => {
-      if (remaining > 0) {
-        r.f += 1
-        remaining -= 1
-      }
-    })
-  const out = {} as Record<K, number>
-  floored.forEach((r) => (out[r.k] = r.f))
-  return out
+/** Disimpan ke kolom analyses.raw_metrics (untuk kalibrasi). */
+export interface RawMetrics {
+  algorithmVersion: typeof ALGORITHM_VERSION
+  R1: number
+  R2: number
+  R3: number
+  R4: number
+  R5: number
+  z1: number
+  z2: number
+  z3: number
+  z4: number
+  z5: number
+  A_symmetry: number
+  proportions: ProportionValues
+  proportionScores: Record<ProportionKey, number>
+  pose: Pose
+  poseMediapipe: Pose | null
+  frameCount: number
+  validFrames: number
+  frameStd: { R1: number; balance: number }
+  source: 'camera' | 'upload'
+  shapeLabel: string
+  confidence: Confidence
+  uncertainty: number
+  warnings: string[]
 }
 
-// ---------------------------------------------------------------------------
-// Pengukuran
-// ---------------------------------------------------------------------------
-
-export function computeMeasurements(px: Point[], imageWidth: number, imageHeight: number): Measurements {
-  const top = px[LM.top]
-  const chin = px[LM.chin]
-  const rawHeight = dist(top, chin)
-  const faceHeight = rawHeight * FACE_HEIGHT_CALIBRATION
-  const foreheadWidth = dist(px[LM.foreheadA], px[LM.foreheadB])
-  const cheekboneWidth = dist(px[LM.cheekA], px[LM.cheekB])
-  const jawWidth = dist(px[LM.jawA], px[LM.jawB])
-  const chinWidth = dist(px[LM.chinA], px[LM.chinB])
-
-  // Proyeksikan titik ke sumbu wajah (10 → 152) agar tahan terhadap kemiringan kepala.
-  const ux = (chin.x - top.x) / (rawHeight || 1)
-  const uy = (chin.y - top.y) / (rawHeight || 1)
-  const along = (p: Point) => (p.x - top.x) * ux + (p.y - top.y) * uy
-  const hairlineExtra = faceHeight - rawHeight
-  const upper = along(px[LM.glabella]) + hairlineExtra
-  const middle = along(px[LM.subnasale]) - along(px[LM.glabella])
-  const lower = rawHeight - along(px[LM.subnasale])
-
-  const safe = (n: number, d: number) => (d > 0 ? n / d : 0)
-  return {
-    faceHeight: round2(faceHeight),
-    foreheadWidth: round2(foreheadWidth),
-    cheekboneWidth: round2(cheekboneWidth),
-    jawWidth: round2(jawWidth),
-    chinWidth: round2(chinWidth),
-    ratios: {
-      R1: round2(safe(faceHeight, cheekboneWidth)),
-      R2: round2(safe(foreheadWidth, cheekboneWidth)),
-      R3: round2(safe(jawWidth, cheekboneWidth)),
-      R4: round2(safe(chinWidth, jawWidth)),
-    },
-    thirds: { upper: round2(upper), middle: round2(middle), lower: round2(lower) },
-    imageWidth,
-    imageHeight,
-  }
+export interface FaceAnalysisResult {
+  algorithmVersion: typeof ALGORITHM_VERSION
+  shape: { primary: FaceShape; label: string; percentages: ShapeScores; confidence: Confidence }
+  ratios: Ratios
+  zScores: ZScores
+  symmetry: number
+  proportion: number
+  proportionDetails: Record<ProportionKey, { value: number; score: number }>
+  balanceScore: number
+  uncertainty: number
+  level: LevelV2
+  pose: Pose
+  warnings: string[]
+  /** Untuk kolom analyses.measurements */
+  measurements: Measurements
+  /** Untuk kolom analyses.raw_metrics */
+  rawMetrics: RawMetrics
 }
 
-// ---------------------------------------------------------------------------
-// Bentuk wajah
-// ---------------------------------------------------------------------------
-
-export function shapeDistance(r: Ratios, profile: Ratios, w: Ratios = RATIO_WEIGHTS): number {
-  return Math.sqrt(
-    w.R1 * (r.R1 - profile.R1) ** 2 +
-      w.R2 * (r.R2 - profile.R2) ** 2 +
-      w.R3 * (r.R3 - profile.R3) ** 2 +
-      w.R4 * (r.R4 - profile.R4) ** 2,
-  )
+export interface FrameInput {
+  /** Daftar wajah dari MediaPipe (masing-masing 478 landmark ternormalisasi 0..1). */
+  faces: Point[][]
+  width: number
+  height: number
+  /** facialTransformationMatrixes[0].data (4×4 column-major), opsional. */
+  matrix?: number[] | null
 }
 
-/** Rasio → persentase tiap bentuk wajah (total 100). */
-export function ratiosToShapeScores(r: Ratios, k: number = SOFTMAX_K): ShapeScores {
-  const shapes = Object.keys(SHAPE_PROFILES) as FaceShape[]
-  const distances = shapes.map((s) => shapeDistance(r, SHAPE_PROFILES[s]))
-  const minD = Math.min(...distances) // stabilkan exp
-  const weights = {} as Record<FaceShape, number>
-  shapes.forEach((s, i) => (weights[s] = Math.exp(-k * (distances[i] - minD))))
-  return normalizeToPercent(weights)
-}
-
-/** Urutkan bentuk dari persentase tertinggi; seri dipecah dengan urutan tetap. */
-export function rankShapes(scores: ShapeScores): FaceShape[] {
-  const order = Object.keys(SHAPE_PROFILES) as FaceShape[]
-  return order.slice().sort((a, b) => scores[b] - scores[a] || order.indexOf(a) - order.indexOf(b))
-}
-
-// ---------------------------------------------------------------------------
-// Skor
-// ---------------------------------------------------------------------------
-
-/**
- * Skor simetri 0–100.
- * Untuk tiap pasangan titik dihitung jarak ke garis tengah (10 → 152) lalu
- * log(kiri/kanan). Median log-rasio dikurangkan terlebih dahulu untuk
- * mengompensasi wajah yang sedikit menoleh (yaw menggeser semua pasangan
- * ke arah yang sama), sehingga yang tersisa adalah asimetri yang sesungguhnya.
- */
-export function symmetryScore(px: Point[]): number {
-  const a = px[LM.top]
-  const b = px[LM.chin]
-  const len = dist(a, b) || 1
-  const lineDist = (p: Point) => Math.abs((b.x - a.x) * (a.y - p.y) - (a.x - p.x) * (b.y - a.y)) / len
-  const logs: number[] = []
-  for (const [l, r] of SYMMETRY_PAIRS) {
-    const dl = lineDist(px[l])
-    const dr = lineDist(px[r])
-    if (dl > 1e-6 && dr > 1e-6) logs.push(Math.log(dl / dr))
-  }
-  if (logs.length === 0) return 0
-  const sorted = logs.slice().sort((x, y) => x - y)
-  const median = sorted[Math.floor(sorted.length / 2)]
-  const meanAbs = logs.reduce((s, v) => s + Math.abs(v - median), 0) / logs.length
-  return Math.round(clamp(100 - meanAbs * 400, 0, 100))
-}
-
-/** Skor proporsi 0–100: kedekatan R1 dengan 1.5 + keseimbangan tiga bagian wajah. */
-export function proportionScore(ratios: Ratios, thirds: Measurements['thirds']): number {
-  const r1Score = clamp(100 - (Math.abs(ratios.R1 - 1.5) / 1.5) * 150, 0, 100)
-  const total = thirds.upper + thirds.middle + thirds.lower
-  let thirdsScore = 0
-  if (total > 0) {
-    const dev =
-      Math.abs(thirds.upper / total - 1 / 3) +
-      Math.abs(thirds.middle / total - 1 / 3) +
-      Math.abs(thirds.lower / total - 1 / 3)
-    thirdsScore = clamp(100 - dev * 300, 0, 100)
-  }
-  return Math.round(0.5 * r1Score + 0.5 * thirdsScore)
-}
-
-export function computeFaceScore(symmetry: number, proportion: number): number {
-  const raw = 0.5 * symmetry + 0.5 * proportion
-  return Math.round(clamp(raw, DISPLAY_SCORE_MIN, DISPLAY_SCORE_MAX))
-}
-
-export function scoreToLevel(score: number): Level {
-  for (const [level, min] of LEVEL_THRESHOLDS) if (score >= min) return level
-  return 'C'
-}
-
-// ---------------------------------------------------------------------------
-// Validasi pose
-// ---------------------------------------------------------------------------
+export type FaceErrorCode = 'NO_FACE' | 'MULTIPLE_FACES' | 'TOO_SMALL' | 'TURNED' | 'PITCHED' | 'TILTED' | 'MOVING' | 'MODEL'
 
 export class FaceAnalysisError extends Error {
   constructor(
-    public code: 'NO_FACE' | 'MULTIPLE_FACES' | 'TURNED' | 'TILTED' | 'TOO_SMALL' | 'MODEL',
+    public code: FaceErrorCode,
     message: string,
   ) {
     super(message)
@@ -282,74 +152,517 @@ export class FaceAnalysisError extends Error {
   }
 }
 
-export function validatePose(px: Point[], imageWidth: number): void {
-  const cheekA = px[LM.cheekA]
-  const cheekB = px[LM.cheekB]
-  const cheekWidth = dist(cheekA, cheekB)
-  if (cheekWidth / imageWidth < POSE_LIMITS.minFaceWidthRatio) {
-    throw new FaceAnalysisError('TOO_SMALL', 'Wajah terlalu kecil/jauh. Dekatkan wajah ke kamera hingga memenuhi panduan oval.')
-  }
-  // Yaw: posisi ujung hidung terhadap titik tengah kedua pipi.
-  const midX = (cheekA.x + cheekB.x) / 2
-  const midY = (cheekA.y + cheekB.y) / 2
-  const axisX = (cheekB.x - cheekA.x) / cheekWidth
-  const axisY = (cheekB.y - cheekA.y) / cheekWidth
-  const nose = px[LM.noseTip]
-  const offset = ((nose.x - midX) * axisX + (nose.y - midY) * axisY) / cheekWidth
-  if (Math.abs(offset) > POSE_LIMITS.maxYawOffset) {
-    throw new FaceAnalysisError('TURNED', 'Wajah terlalu menoleh. Hadapkan wajah lurus ke kamera lalu ulangi.')
-  }
-  // Roll: kemiringan garis mata.
-  const e1 = px[LM.eyeOuterA]
-  const e2 = px[LM.eyeOuterB]
-  let roll = (Math.atan2(e2.y - e1.y, e2.x - e1.x) * 180) / Math.PI
-  if (roll > 90) roll -= 180
-  if (roll < -90) roll += 180
-  if (Math.abs(roll) > POSE_LIMITS.maxRollDeg) {
-    throw new FaceAnalysisError('TILTED', 'Kepala terlalu miring. Tegakkan kepala lalu ulangi.')
-  }
+const ERROR_MESSAGES: Record<Exclude<FaceErrorCode, 'MODEL'>, string> = {
+  NO_FACE: 'Wajah tidak terdeteksi. Pastikan wajah terlihat jelas, cukup cahaya, dan tidak tertutup.',
+  MULTIPLE_FACES: 'Terdeteksi lebih dari satu wajah. Pastikan hanya ada satu wajah di foto.',
+  TOO_SMALL: 'Wajah terlalu kecil/jauh. Dekatkan wajah ke kamera hingga memenuhi panduan oval.',
+  TURNED: 'Wajah terlalu menoleh. Hadapkan wajah lurus ke kamera lalu ulangi.',
+  PITCHED: 'Kepala terlalu menunduk atau mendongak. Tatap kamera sejajar mata lalu ulangi.',
+  TILTED: 'Kepala terlalu miring. Tegakkan kepala lalu ulangi.',
+  MOVING: 'Wajah bergerak, coba lagi dengan kepala diam.',
+}
+const fail = (code: Exclude<FaceErrorCode, 'MODEL'>) => new FaceAnalysisError(code, ERROR_MESSAGES[code])
+
+export const POSE_WARNING = 'Hasil kurang akurat, coba posisi lebih lurus.'
+
+// ---------------------------------------------------------------------------
+// Utilitas matematika
+// ---------------------------------------------------------------------------
+
+const sub = (a: Vec3, b: Vec3): Vec3 => ({ x: a.x - b.x, y: a.y - b.y, z: a.z - b.z })
+const add = (a: Vec3, b: Vec3): Vec3 => ({ x: a.x + b.x, y: a.y + b.y, z: a.z + b.z })
+const mul = (a: Vec3, k: number): Vec3 => ({ x: a.x * k, y: a.y * k, z: a.z * k })
+const dot = (a: Vec3, b: Vec3) => a.x * b.x + a.y * b.y + a.z * b.z
+export const dist3 = (a: Vec3, b: Vec3) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z)
+const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v))
+const round = (v: number, d = 4) => Math.round(v * 10 ** d) / 10 ** d
+const deg = (rad: number) => (rad * 180) / Math.PI
+
+export function median(values: number[]): number {
+  if (values.length === 0) return NaN
+  const s = values.slice().sort((a, b) => a - b)
+  const m = Math.floor(s.length / 2)
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2
 }
 
-// ---------------------------------------------------------------------------
-// Analisis lengkap
-// ---------------------------------------------------------------------------
+export function stdDev(values: number[]): number {
+  if (values.length < 2) return 0
+  const mean = values.reduce((a, b) => a + b, 0) / values.length
+  return Math.sqrt(values.reduce((a, b) => a + (b - mean) ** 2, 0) / (values.length - 1))
+}
 
-export interface FaceAnalysisResult {
-  faceShape: FaceShape
-  shapeScores: ShapeScores
-  faceScore: number
-  symmetryScore: number
-  proportionScore: number
-  level: Level
-  measurements: Measurements
+function centroid(pts: Vec3[]): Vec3 {
+  const c = pts.reduce((acc, p) => add(acc, p), { x: 0, y: 0, z: 0 })
+  return mul(c, 1 / pts.length)
+}
+
+const applyMat = (m: Mat3, p: Vec3): Vec3 => ({
+  x: m[0][0] * p.x + m[0][1] * p.y + m[0][2] * p.z,
+  y: m[1][0] * p.x + m[1][1] * p.y + m[1][2] * p.z,
+  z: m[2][0] * p.x + m[2][1] * p.y + m[2][2] * p.z,
+})
+const transpose = (m: Mat3): Mat3 => [
+  [m[0][0], m[1][0], m[2][0]],
+  [m[0][1], m[1][1], m[2][1]],
+  [m[0][2], m[1][2], m[2][2]],
+]
+
+/** Eigen-dekomposisi matriks simetris (metode Jacobi). vectors[i][k] = komponen i dari eigenvektor k. */
+export function jacobiEigen(input: number[][]): { values: number[]; vectors: number[][] } {
+  const n = input.length
+  const a = input.map((r) => r.slice())
+  const v = Array.from({ length: n }, (_, i) => Array.from({ length: n }, (_, j): number => (i === j ? 1 : 0)))
+  for (let sweep = 0; sweep < 100; sweep++) {
+    let off = 0
+    for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) off += a[i][j] ** 2
+    if (off < 1e-20) break
+    for (let p = 0; p < n; p++) {
+      for (let q = p + 1; q < n; q++) {
+        if (Math.abs(a[p][q]) < 1e-30) continue
+        const theta = (a[q][q] - a[p][p]) / (2 * a[p][q])
+        const t = Math.sign(theta || 1) / (Math.abs(theta) + Math.sqrt(theta * theta + 1))
+        const c = 1 / Math.sqrt(t * t + 1)
+        const s = t * c
+        for (let k = 0; k < n; k++) {
+          const akp = a[k][p]
+          const akq = a[k][q]
+          a[k][p] = c * akp - s * akq
+          a[k][q] = s * akp + c * akq
+        }
+        for (let k = 0; k < n; k++) {
+          const apk = a[p][k]
+          const aqk = a[q][k]
+          a[p][k] = c * apk - s * aqk
+          a[q][k] = s * apk + c * aqk
+        }
+        for (let k = 0; k < n; k++) {
+          const vkp = v[k][p]
+          const vkq = v[k][q]
+          v[k][p] = c * vkp - s * vkq
+          v[k][q] = s * vkp + c * vkq
+        }
+      }
+    }
+  }
+  return { values: a.map((r, i) => r[i]), vectors: v }
 }
 
 /**
- * @param faces daftar wajah dari MediaPipe (masing-masing 478 landmark ternormalisasi)
+ * Rotasi terbaik R sehingga R·(src − c_src) ≈ k·(dst − c_dst) (metode kuaternion Horn).
  */
-export function analyzeFaces(faces: Point[][], imageWidth: number, imageHeight: number): FaceAnalysisResult {
-  if (!faces || faces.length === 0) {
-    throw new FaceAnalysisError('NO_FACE', 'Wajah tidak terdeteksi. Pastikan wajah terlihat jelas, cukup cahaya, dan tidak tertutup.')
+export function bestFitRotation(src: Vec3[], dst: Vec3[]): Mat3 {
+  const cs = centroid(src)
+  const cd = centroid(dst)
+  let Sxx = 0, Sxy = 0, Sxz = 0, Syx = 0, Syy = 0, Syz = 0, Szx = 0, Szy = 0, Szz = 0 // prettier-ignore
+  for (let i = 0; i < src.length; i++) {
+    const a = sub(src[i], cs)
+    const b = sub(dst[i], cd)
+    Sxx += a.x * b.x; Sxy += a.x * b.y; Sxz += a.x * b.z // prettier-ignore
+    Syx += a.y * b.x; Syy += a.y * b.y; Syz += a.y * b.z // prettier-ignore
+    Szx += a.z * b.x; Szy += a.z * b.y; Szz += a.z * b.z // prettier-ignore
   }
-  if (faces.length > 1) {
-    throw new FaceAnalysisError('MULTIPLE_FACES', 'Terdeteksi lebih dari satu wajah. Pastikan hanya ada satu wajah di foto.')
-  }
-  const px = toPixels(faces[0], imageWidth, imageHeight)
-  validatePose(px, imageWidth)
+  const N = [
+    [Sxx + Syy + Szz, Syz - Szy, Szx - Sxz, Sxy - Syx],
+    [Syz - Szy, Sxx - Syy - Szz, Sxy + Syx, Szx + Sxz],
+    [Szx - Sxz, Sxy + Syx, -Sxx + Syy - Szz, Syz + Szy],
+    [Sxy - Syx, Szx + Sxz, Syz + Szy, -Sxx - Syy + Szz],
+  ]
+  const { values, vectors } = jacobiEigen(N)
+  let best = 0
+  for (let i = 1; i < 4; i++) if (values[i] > values[best]) best = i
+  const [w, x, y, z] = [vectors[0][best], vectors[1][best], vectors[2][best], vectors[3][best]]
+  return [
+    [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+    [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+    [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)],
+  ]
+}
 
-  const measurements = computeMeasurements(px, imageWidth, imageHeight)
-  const shapeScores = ratiosToShapeScores(measurements.ratios)
-  const faceShape = rankShapes(shapeScores)[0]
-  const sym = symmetryScore(px)
-  const prop = proportionScore(measurements.ratios, measurements.thirds)
-  const faceScore = computeFaceScore(sym, prop)
+/** R = Rz(roll)·Ry(yaw)·Rx(pitch) → sudut dalam derajat (x kanan, y bawah, z menjauh). */
+export function rotationToEuler(R: Mat3): Pose {
   return {
-    faceShape,
-    shapeScores,
-    faceScore,
-    symmetryScore: sym,
-    proportionScore: prop,
-    level: scoreToLevel(faceScore),
-    measurements,
+    yaw: round(deg(Math.asin(clamp(-R[2][0], -1, 1))), 2),
+    pitch: round(deg(Math.atan2(R[2][1], R[2][2])), 2),
+    roll: round(deg(Math.atan2(R[1][0], R[0][0])), 2),
+  }
+}
+
+/** Bagian rotasi dari facialTransformationMatrix MediaPipe (4×4 column-major). */
+export function poseFromMediapipeMatrix(data: number[] | null | undefined): Pose | null {
+  if (!data || data.length < 16) return null
+  const col = (c: number): Vec3 => ({ x: data[c * 4], y: data[c * 4 + 1], z: data[c * 4 + 2] })
+  const [c0, c1, c2] = [col(0), col(1), col(2)].map((v) => {
+    const n = Math.hypot(v.x, v.y, v.z) || 1
+    return mul(v, 1 / n)
+  })
+  const R: Mat3 = [
+    [c0.x, c1.x, c2.x],
+    [c0.y, c1.y, c2.y],
+    [c0.z, c1.z, c2.z],
+  ]
+  return rotationToEuler(R)
+}
+
+// ---------------------------------------------------------------------------
+// Langkah 0 — pose, frontalisasi, satuan
+// ---------------------------------------------------------------------------
+
+const CANONICAL: Vec3[] = (canonicalFace as number[][]).map(([x, y, z]) => ({ x, y, z }))
+
+export function toMetric(landmarks: Point[], width: number, height: number): Vec3[] {
+  return landmarks.map((p) => ({ x: p.x * width, y: p.y * height, z: (p.z ?? 0) * width }))
+}
+
+/** Estimasi rotasi kepala dengan menyelaraskan titik kaku ke model kanonik. */
+export function estimatePose(pts: Vec3[], cfg: FaceConfig = FACE_CONFIG): { R: Mat3; pose: Pose } {
+  const idx = cfg.landmarks.poseAnchors
+  const R = bestFitRotation(
+    idx.map((i) => CANONICAL[i]),
+    idx.map((i) => pts[i]),
+  )
+  return { R, pose: rotationToEuler(R) }
+}
+
+/** Putar balik wajah agar menghadap lurus (invers rotasi terhadap pusat titik kaku). */
+export function frontalize(pts: Vec3[], R: Mat3, cfg: FaceConfig = FACE_CONFIG): Vec3[] {
+  const c = centroid(cfg.landmarks.poseAnchors.map((i) => pts[i]))
+  const Rt = transpose(R)
+  return pts.map((p) => add(applyMat(Rt, sub(p, c)), c))
+}
+
+// ---------------------------------------------------------------------------
+// Langkah 1, 4, 5 — pengukuran satu frame
+// ---------------------------------------------------------------------------
+
+/** Sudut (derajat, 2D pada wajah yang sudah difrontalkan) di titik `at` antara arah ke a dan ke b. */
+function angleAt(at: Vec3, a: Vec3, b: Vec3): number {
+  const u = { x: a.x - at.x, y: a.y - at.y }
+  const v = { x: b.x - at.x, y: b.y - at.y }
+  return deg(Math.atan2(Math.abs(u.x * v.y - u.y * v.x), u.x * v.x + u.y * v.y))
+}
+
+/** Bidang tengah wajah (least squares): titik pusat + normal (eigenvektor varians terkecil). */
+export function fitMidPlane(pts: Vec3[]): { point: Vec3; normal: Vec3 } {
+  const c = centroid(pts)
+  const C = [
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+  ]
+  for (const p of pts) {
+    const d = [p.x - c.x, p.y - c.y, p.z - c.z]
+    for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) C[i][j] += d[i] * d[j]
+  }
+  const { values, vectors } = jacobiEigen(C)
+  let k = 0
+  for (let i = 1; i < 3; i++) if (values[i] < values[k]) k = i
+  const n = { x: vectors[0][k], y: vectors[1][k], z: vectors[2][k] }
+  const len = Math.hypot(n.x, n.y, n.z) || 1
+  return { point: c, normal: mul(n, 1 / len) }
+}
+
+/** Langkah 4 — rata-rata jarak (satuan IOD) antara titik kiri yang dicerminkan dan titik kanan. */
+export function mirrorAsymmetry(pts: Vec3[], iod: number, cfg: FaceConfig = FACE_CONFIG): number {
+  const plane = fitMidPlane(cfg.landmarks.midline.map((i) => pts[i]))
+  const mirror = (p: Vec3) => sub(p, mul(plane.normal, 2 * dot(sub(p, plane.point), plane.normal)))
+  const pairs = cfg.landmarks.symmetryPairs
+  const total = pairs.reduce((s, [l, r]) => s + dist3(mirror(pts[l]), pts[r]), 0)
+  return total / pairs.length / (iod || 1)
+}
+
+/**
+ * Ukur satu wajah (Langkah 0, 1, 4, 5) dan validasi pose (Langkah 7).
+ * Melempar FaceAnalysisError bila foto harus diulang.
+ */
+export function measureFace(landmarks: Point[], width: number, height: number, matrix?: number[] | null, cfg: FaceConfig = FACE_CONFIG): FrameMetrics {
+  const L = cfg.landmarks
+  const raw = toMetric(landmarks, width, height)
+
+  const faceWidthRatio = Math.hypot(raw[L.cheekA].x - raw[L.cheekB].x, raw[L.cheekA].y - raw[L.cheekB].y) / width
+  if (faceWidthRatio < cfg.validation.minFaceWidthRatio) throw fail('TOO_SMALL')
+
+  const { R, pose } = estimatePose(raw, cfg)
+  const v = cfg.validation
+  if (Math.abs(pose.yaw) > v.maxYaw) throw fail('TURNED')
+  if (Math.abs(pose.pitch) > v.maxPitch) throw fail('PITCHED')
+  if (Math.abs(pose.roll) > v.maxRoll) throw fail('TILTED')
+
+  const p = frontalize(raw, R, cfg)
+  const d = (a: number, b: number) => dist3(p[a], p[b])
+  const iod = d(L.irisA, L.irisB) || 1
+
+  const H = d(L.top, L.chin) // tanpa ×1,2 — hanya titik yang terdeteksi
+  const wForehead = d(L.foreheadA, L.foreheadB)
+  const wCheek = d(L.cheekA, L.cheekB)
+  const wJaw = d(L.jawA, L.jawB)
+  const wChin = d(L.chinA, L.chinB)
+  const jawAngle =
+    (angleAt(p[L.jawA], p[L.cheekA], p[L.chin]) + angleAt(p[L.jawB], p[L.cheekB], p[L.chin])) / 2
+
+  const interEye = d(L.endocanthionA, L.endocanthionB)
+  const eyeWidth = (d(L.exocanthionA, L.endocanthionA) + d(L.exocanthionB, L.endocanthionB)) / 2
+  const noseWidth = d(L.alareA, L.alareB)
+  const R1 = H / wCheek
+
+  return {
+    ratios: { R1, R2: wForehead / wCheek, R3: wJaw / wCheek, R4: wChin / wJaw, R5: jawAngle },
+    aSymmetry: mirrorAsymmetry(p, iod, cfg),
+    proportions: {
+      P1: d(L.glabella, L.subnasale) / d(L.subnasale, L.chin),
+      P2: d(L.subnasale, L.upperLipInner) / d(L.lowerLipInner, L.chin),
+      P3: interEye / eyeWidth,
+      P4: noseWidth / interEye,
+      P5: d(L.mouthA, L.mouthB) / noseWidth,
+      P6: R1,
+    },
+    pose,
+    poseMediapipe: poseFromMediapipeMatrix(matrix),
+    widths: {
+      faceHeight: H / iod,
+      foreheadWidth: wForehead / iod,
+      cheekboneWidth: wCheek / iod,
+      jawWidth: wJaw / iod,
+      chinWidth: wChin / iod,
+    },
+    faceWidthRatio,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Langkah 2, 3 — z-score & keanggotaan bentuk
+// ---------------------------------------------------------------------------
+
+export function toZScores(r: Ratios, cfg: FaceConfig = FACE_CONFIG): ZScores {
+  const z = (k: RatioKey) => (r[k] - cfg.population[k].mu) / cfg.population[k].sigma
+  return { z1: z('R1'), z2: z('R2'), z3: z('R3'), z4: z('R4'), z5: z('R5') }
+}
+
+/** Keanggotaan mentah tiap bentuk (belum dinormalisasi). */
+export function shapeMemberships(z: ZScores, cfg: FaceConfig = FACE_CONFIG): ShapeScores {
+  const r = cfg.shapeRules
+  const s = (x: number) => 1 / (1 + Math.exp(-r.sigmoidSlope * x))
+  const oblong = s(z.z1 - r.lonjongZ1)
+  const round_ = s(-z.z1 - r.bulatZ1) * s(z.z3) * s(z.z5)
+  const square = s(z.z3 - r.kotakZ3) * s(r.kotakZ1 - z.z1) * s(-z.z5)
+  const heart = s(z.z2 - r.hatiZ2) * s(-z.z3 - r.hatiZ3) * s(-z.z4)
+  const diamond = s(-z.z2 - r.diamondZ2) * s(-z.z3 - r.diamondZ3)
+  const norm = Math.sqrt(z.z1 ** 2 + z.z2 ** 2 + z.z3 ** 2 + z.z4 ** 2 + z.z5 ** 2)
+  const oval = (1 - Math.max(oblong, round_, square, heart, diamond)) * Math.exp(-0.5 * (norm / (Math.sqrt(5) * r.ovalSpread)) ** 2)
+  return { oval, round: round_, square, heart, oblong, diamond }
+}
+
+/** Bulatkan persentase agar totalnya tepat 100 (metode sisa terbesar). */
+export function normalizeToPercent<K extends string>(values: Record<K, number>): Record<K, number> {
+  const keys = Object.keys(values) as K[]
+  const total = keys.reduce((s, k) => s + Math.max(0, values[k]), 0)
+  const out = {} as Record<K, number>
+  if (total <= 0 || !Number.isFinite(total)) {
+    const even = Math.floor(100 / keys.length)
+    keys.forEach((k, i) => (out[k] = even + (i < 100 - even * keys.length ? 1 : 0)))
+    return out
+  }
+  const parts = keys.map((k) => {
+    const v = (Math.max(0, values[k]) / total) * 100
+    return { k, f: Math.floor(v), rem: v - Math.floor(v) }
+  })
+  let remaining = 100 - parts.reduce((s, p) => s + p.f, 0)
+  parts
+    .slice()
+    .sort((a, b) => b.rem - a.rem)
+    .forEach((p) => {
+      if (remaining > 0) {
+        p.f += 1
+        remaining -= 1
+      }
+    })
+  parts.forEach((p) => (out[p.k] = p.f))
+  return out
+}
+
+/** Urutkan bentuk dari persentase tertinggi; seri dipecah dengan urutan tetap. */
+export function rankShapes(scores: ShapeScores): FaceShape[] {
+  return FACE_SHAPE_ORDER.slice().sort((a, b) => scores[b] - scores[a] || FACE_SHAPE_ORDER.indexOf(a) - FACE_SHAPE_ORDER.indexOf(b))
+}
+
+export function confidenceFromGap(gap: number, cfg: FaceConfig = FACE_CONFIG): Confidence {
+  return gap >= cfg.confidence.highGap ? 'tinggi' : gap >= cfg.confidence.mediumGap ? 'sedang' : 'rendah'
+}
+
+export function downgradeConfidence(c: Confidence): Confidence {
+  return c === 'tinggi' ? 'sedang' : 'rendah'
+}
+
+export function shapeLabel(ranked: FaceShape[], confidence: Confidence): string {
+  return confidence === 'rendah' ? `Kombinasi ${FACE_SHAPE_LABEL[ranked[0]]}–${FACE_SHAPE_LABEL[ranked[1]]}` : FACE_SHAPE_LABEL[ranked[0]]
+}
+
+// ---------------------------------------------------------------------------
+// Langkah 4–6 — skor
+// ---------------------------------------------------------------------------
+
+export function symmetryScore(aSymmetry: number, cfg: FaceConfig = FACE_CONFIG): number {
+  const x = aSymmetry / cfg.symmetry.aMedian
+  return 100 * Math.exp(-cfg.symmetry.k * x * x)
+}
+
+export function proportionScores(values: ProportionValues, cfg: FaceConfig = FACE_CONFIG): Record<ProportionKey, { value: number; score: number }> {
+  const out = {} as Record<ProportionKey, { value: number; score: number }>
+  for (const key of Object.keys(cfg.proportions) as ProportionKey[]) {
+    const spec = cfg.proportions[key]
+    const ideal = spec.ideal === 'muR1' ? cfg.population.R1.mu : spec.ideal
+    const sigma = spec.sigma === 'sigmaR1' ? cfg.population.R1.sigma : spec.sigma
+    const score = 100 * Math.exp(-0.5 * ((values[key] - ideal) / sigma) ** 2)
+    out[key] = { value: round(values[key]), score: round(score, 1) }
+  }
+  return out
+}
+
+export function levelFor(balance: number, symmetry: number, proportion: number, cfg: FaceConfig = FACE_CONFIG): LevelV2 {
+  const l = cfg.levels
+  if (balance >= l.sempurna.score && symmetry >= l.sempurna.symmetry && proportion >= l.sempurna.proportion) return 'Sempurna'
+  if (balance >= l.S) return 'S'
+  if (balance >= l.A) return 'A'
+  if (balance >= l.B) return 'B'
+  if (balance >= l.C) return 'C'
+  return 'D'
+}
+
+/** Hitung semua skor dari metrik inti (murni; dipakai juga oleh scripts/calibrate.ts). */
+export function scoreMetrics(m: CoreMetrics, cfg: FaceConfig = FACE_CONFIG): ScoredMetrics {
+  const zScores = toZScores(m.ratios, cfg)
+  const percentages = normalizeToPercent(shapeMemberships(zScores, cfg))
+  const ranked = rankShapes(percentages)
+  const symmetry = symmetryScore(m.aSymmetry, cfg)
+  const proportionDetails = proportionScores(m.proportions, cfg)
+  const details = Object.values(proportionDetails)
+  const proportion = details.reduce((s, d) => s + d.score, 0) / details.length
+  const balanceScore = cfg.balance.symmetryWeight * symmetry + cfg.balance.proportionWeight * proportion
+  return {
+    zScores,
+    percentages,
+    ranked,
+    gap: percentages[ranked[0]] - percentages[ranked[1]],
+    symmetry,
+    proportion,
+    proportionDetails,
+    balanceScore,
+    level: levelFor(balanceScore, symmetry, proportion, cfg),
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-frame & hasil akhir
+// ---------------------------------------------------------------------------
+
+function medianRecord<K extends string>(records: Array<Record<K, number>>): Record<K, number> {
+  const keys = Object.keys(records[0]) as K[]
+  const out = {} as Record<K, number>
+  keys.forEach((k) => (out[k] = median(records.map((r) => r[k]))))
+  return out
+}
+
+/**
+ * Analisis lengkap dari satu atau beberapa frame.
+ * @param source 'camera' (multi-frame) atau 'upload' (satu foto)
+ */
+export function analyzeFrames(frames: FrameInput[], source: 'camera' | 'upload', cfg: FaceConfig = FACE_CONFIG): FaceAnalysisResult {
+  if (frames.length === 0) throw fail('NO_FACE')
+  const valid: FrameMetrics[] = []
+  const errors: FaceAnalysisError[] = []
+  for (const f of frames) {
+    try {
+      if (!f.faces || f.faces.length === 0) throw fail('NO_FACE')
+      if (f.faces.length > 1) throw fail('MULTIPLE_FACES')
+      valid.push(measureFace(f.faces[0], f.width, f.height, f.matrix, cfg))
+    } catch (err) {
+      if (err instanceof FaceAnalysisError) errors.push(err)
+      else throw err
+    }
+  }
+  const needed = Math.max(1, Math.ceil(frames.length * cfg.multiFrame.minValidFraction))
+  if (valid.length < needed) {
+    // Laporkan alasan yang paling sering muncul
+    const counts = new Map<FaceErrorCode, number>()
+    errors.forEach((e) => counts.set(e.code, (counts.get(e.code) ?? 0) + 1))
+    const top = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]
+    throw errors.find((e) => e.code === top[0])!
+  }
+
+  const r1Std = stdDev(valid.map((v) => v.ratios.R1))
+  if (valid.length >= 2 && r1Std > cfg.multiFrame.maxFrameStd.R1) throw fail('MOVING')
+
+  const core: CoreMetrics = {
+    ratios: medianRecord(valid.map((v) => v.ratios)),
+    aSymmetry: median(valid.map((v) => v.aSymmetry)),
+    proportions: medianRecord(valid.map((v) => v.proportions)),
+  }
+  const scored = scoreMetrics(core, cfg)
+  const balanceStd = stdDev(valid.map((v) => scoreMetrics(v, cfg).balanceScore))
+  const uncertainty = valid.length >= 2 ? Math.max(1, Math.round(balanceStd)) : cfg.singleFrameUncertainty.balance
+
+  const pose = medianRecord(valid.map((v) => v.pose)) as Pose
+  const mpPoses = valid.map((v) => v.poseMediapipe).filter((p): p is Pose => p !== null)
+  const poseMediapipe = mpPoses.length ? (medianRecord(mpPoses) as Pose) : null
+  const widths = medianRecord(valid.map((v) => v.widths))
+
+  let confidence = confidenceFromGap(scored.gap, cfg)
+  const warnings: string[] = []
+  const w = cfg.validation.warnAngle
+  if (Math.abs(pose.yaw) >= w || Math.abs(pose.pitch) >= w || Math.abs(pose.roll) >= w) {
+    confidence = downgradeConfidence(confidence)
+    warnings.push(POSE_WARNING)
+  }
+  const label = shapeLabel(scored.ranked, confidence)
+  const balanceScore = Math.round(scored.balanceScore)
+  const symmetry = Math.round(scored.symmetry)
+  const proportion = Math.round(scored.proportion)
+  const ratios = Object.fromEntries(Object.entries(core.ratios).map(([k, v]) => [k, round(v)])) as Ratios
+  const zScores = Object.fromEntries(Object.entries(scored.zScores).map(([k, v]) => [k, round(v, 3)])) as ZScores
+  const proportionScoreMap = Object.fromEntries(
+    Object.entries(scored.proportionDetails).map(([k, v]) => [k, v.score]),
+  ) as Record<ProportionKey, number>
+
+  return {
+    algorithmVersion: ALGORITHM_VERSION,
+    shape: { primary: scored.ranked[0], label, percentages: scored.percentages, confidence },
+    ratios,
+    zScores,
+    symmetry,
+    proportion,
+    proportionDetails: scored.proportionDetails,
+    balanceScore,
+    uncertainty,
+    level: scored.level,
+    pose,
+    warnings,
+    measurements: {
+      faceHeight: round(widths.faceHeight),
+      foreheadWidth: round(widths.foreheadWidth),
+      cheekboneWidth: round(widths.cheekboneWidth),
+      jawWidth: round(widths.jawWidth),
+      chinWidth: round(widths.chinWidth),
+      unit: 'IOD',
+      ratios,
+      imageWidth: frames[0].width,
+      imageHeight: frames[0].height,
+    },
+    rawMetrics: {
+      algorithmVersion: ALGORITHM_VERSION,
+      ...ratios,
+      ...zScores,
+      A_symmetry: round(core.aSymmetry, 5),
+      proportions: Object.fromEntries(Object.entries(core.proportions).map(([k, v]) => [k, round(v)])) as ProportionValues,
+      proportionScores: proportionScoreMap,
+      pose,
+      poseMediapipe,
+      frameCount: frames.length,
+      validFrames: valid.length,
+      frameStd: { R1: round(r1Std, 5), balance: round(balanceStd, 3) },
+      source,
+      shapeLabel: label,
+      confidence,
+      uncertainty,
+      warnings,
+    },
   }
 }

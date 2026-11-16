@@ -1,113 +1,284 @@
 import { describe, expect, it } from 'vitest'
-import canonical from './__fixtures__/canonicalFace.json'
+import canonical from './canonicalFace.json'
 import {
   FaceAnalysisError,
-  SHAPE_PROFILES,
-  analyzeFaces,
-  computeFaceScore,
+  POSE_WARNING,
+  analyzeFrames,
+  levelFor,
+  measureFace,
   normalizeToPercent,
   rankShapes,
-  ratiosToShapeScores,
-  scoreToLevel,
+  scoreMetrics,
+  shapeLabel,
+  type CoreMetrics,
+  type FrameInput,
   type Point,
 } from './faceAnalysis'
+import { FACE_CONFIG, type LevelV2, type ProportionKey } from './faceConfig'
 import type { FaceShape } from './types'
 
+// ---------------------------------------------------------------------------
+// Helper wajah sintetis (dibuat dari landmark kanonik MediaPipe, 1000×1000 px)
+// ---------------------------------------------------------------------------
+
+const BASE: Point[] = (canonical as number[][]).map(([x, y, z]) => ({ x, y, z }))
+const Y_NOSE = BASE[1].y
+const Y_EYES = BASE[168].y
+const Y_CHIN = BASE[152].y
+const IOD = Math.hypot(BASE[473].x - BASE[468].x, BASE[473].y - BASE[468].y)
+
+type Transform = (p: Point) => Point
+const vScale =
+  (k: number): Transform =>
+  (p) => ({ ...p, y: 0.5 + (p.y - 0.5) * k })
+/** Skala horizontal titik di bawah y0; faktor bisa bergantung kedalaman t (0 di y0, 1 di dagu). */
+const xBelow =
+  (y0: number, f: (t: number) => number): Transform =>
+  (p) => (p.y <= y0 ? p : { ...p, x: 0.5 + (p.x - 0.5) * f((p.y - y0) / (Y_CHIN - y0)) })
+const xAbove =
+  (y0: number, k: number): Transform =>
+  (p) => (p.y >= y0 ? p : { ...p, x: 0.5 + (p.x - 0.5) * k })
+/** Rotasi 3D terhadap pusat (0.5, 0.5, 0): yaw (sumbu y), pitch (sumbu x), roll (sumbu z). */
+const rotate = (yawDeg: number, pitchDeg = 0, rollDeg = 0): Transform => {
+  const [a, b, c] = [yawDeg, pitchDeg, rollDeg].map((d) => (d * Math.PI) / 180)
+  return (p) => {
+    let x = p.x - 0.5
+    let y = p.y - 0.5
+    let z = p.z ?? 0
+    ;[x, z] = [x * Math.cos(a) + z * Math.sin(a), -x * Math.sin(a) + z * Math.cos(a)] // yaw
+    ;[y, z] = [y * Math.cos(b) - z * Math.sin(b), y * Math.sin(b) + z * Math.cos(b)] // pitch
+    ;[x, y] = [x * Math.cos(c) - y * Math.sin(c), x * Math.sin(c) + y * Math.cos(c)] // roll
+    return { x: x + 0.5, y: y + 0.5, z }
+  }
+}
+const make = (...fs: Transform[]) => BASE.map((p) => fs.reduce((q, f) => f(q), p))
+const frame = (pts: Point[]): FrameInput => ({ faces: [pts], width: 1000, height: 1000 })
+const analyze = (pts: Point[]) => analyzeFrames([frame(pts)], 'upload')
 const sum = (o: Record<string, number>) => Object.values(o).reduce((a, b) => a + b, 0)
-const canonicalFace: Point[] = (canonical as number[][]).map(([x, y, z]) => ({ x, y, z }))
 
-describe('normalizeToPercent', () => {
-  it('selalu berjumlah 100', () => {
-    expect(sum(normalizeToPercent({ a: 1, b: 1, c: 1 }))).toBe(100)
-    expect(sum(normalizeToPercent({ a: 0.123, b: 0.456, c: 0.789, d: 0.001 }))).toBe(100)
+/** PRNG deterministik (mulberry32) + Box–Muller → hasil test selalu sama. */
+function rng(seed: number) {
+  let s = seed >>> 0
+  const uniform = () => {
+    s = (s + 0x6d2b79f5) >>> 0
+    let t = s
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+  const normal = () => Math.sqrt(-2 * Math.log(uniform() || 1e-12)) * Math.cos(2 * Math.PI * uniform())
+  return { uniform, normal }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Wajah kanonik
+// ---------------------------------------------------------------------------
+
+describe('1. wajah kanonik MediaPipe', () => {
+  const r = analyze(BASE)
+
+  it('Oval, z-score ≈ 0, simetri ≥ 98', () => {
+    expect(r.shape.primary).toBe('oval')
+    Object.values(r.zScores).forEach((z) => expect(Math.abs(z)).toBeLessThan(0.05))
+    expect(r.symmetry).toBeGreaterThanOrEqual(98)
+    expect(r.algorithmVersion).toBe('v2')
+    expect(r.pose.yaw).toBeCloseTo(0, 1)
+  })
+
+  it('skor keseimbangan tidak lagi otomatis 96 dan berada di rentang penuh 0–100', () => {
+    console.log(`[kanonik] skor=${r.balanceScore} ± ${r.uncertainty}, simetri=${r.symmetry}, proporsi=${r.proportion}, level=${r.level}`)
+    console.log('[kanonik] proporsi:', JSON.stringify(r.proportionDetails))
+    expect(r.balanceScore).not.toBe(96)
+    expect(r.balanceScore).toBeGreaterThanOrEqual(0)
+    expect(r.balanceScore).toBeLessThanOrEqual(100)
+    expect(r.uncertainty).toBe(FACE_CONFIG.singleFrameUncertainty.balance)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 2. Wajah sintetis
+// ---------------------------------------------------------------------------
+
+describe('2. wajah sintetis → bentuk yang benar', () => {
+  const cases: Array<[string, Point[], FaceShape[]]> = [
+    ['diregangkan vertikal 15%', make(vScale(1.15)), ['oblong']],
+    ['dimampatkan 12% + rahang dilebarkan', make(vScale(0.88), xBelow(Y_NOSE, () => 1.08)), ['round', 'square']],
+    ['rahang dilebarkan & dipertajam', make(xBelow(Y_NOSE, (t) => 1 + 0.18 * t)), ['square']],
+    ['dahi lebar, rahang & dagu sempit', make(xAbove(Y_EYES, 1.1), xBelow(Y_NOSE, (t) => 1 - 0.14 * t)), ['heart']],
+    ['dahi & rahang dipersempit', make(xAbove(Y_EYES, 0.9), xBelow(Y_NOSE, () => 0.9)), ['diamond']],
+  ]
+  it.each(cases)('%s', (_name, pts, expected) => {
+    const r = analyze(pts)
+    expect(expected).toContain(r.shape.primary)
+    expect(sum(r.shape.percentages)).toBe(100)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 3. Asimetri buatan
+// ---------------------------------------------------------------------------
+
+describe('3. asimetri buatan', () => {
+  it('geser sisi kiri 3% IOD ke luar → simetri < 60 (median tidak lagi menyembunyikan asimetri)', () => {
+    const shifted = BASE.map((p) => (p.x < 0.5 - 1e-6 ? { ...p, x: p.x - 0.03 * IOD } : p))
+    const r = analyze(shifted)
+    console.log(`[asimetri] simetri=${r.symmetry}`)
+    expect(r.symmetry).toBeLessThan(60)
+    expect(analyze(BASE).symmetry - r.symmetry).toBeGreaterThan(30)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 4. Pose & validasi
+// ---------------------------------------------------------------------------
+
+describe('4. pose', () => {
+  it('yaw 10° lalu difrontalkan → rasio berbeda < 2% dan yaw terdeteksi ≈ 10°', () => {
+    const straight = measureFace(BASE, 1000, 1000)
+    const turned = measureFace(make(rotate(10)), 1000, 1000)
+    expect(Math.abs(Math.abs(turned.pose.yaw) - 10)).toBeLessThan(0.5)
+    for (const k of ['R1', 'R2', 'R3', 'R4', 'R5'] as const) {
+      expect(Math.abs(turned.ratios[k] / straight.ratios[k] - 1)).toBeLessThan(0.02)
+    }
+  })
+
+  it('pitch & roll terdeteksi dengan benar', () => {
+    expect(Math.abs(measureFace(make(rotate(0, 8)), 1000, 1000).pose.pitch)).toBeCloseTo(8, 0)
+    expect(Math.abs(measureFace(make(rotate(0, 0, 7)), 1000, 1000).pose.roll)).toBeCloseTo(7, 0)
+  })
+
+  it('menolak yaw > 12°, pitch > 12°, roll > 10°', () => {
+    expect(() => analyze(make(rotate(15)))).toThrow(/menoleh/)
+    expect(() => analyze(make(rotate(0, 15)))).toThrow(/menunduk|mendongak/)
+    expect(() => analyze(make(rotate(0, 0, 12)))).toThrow(/miring/)
+  })
+
+  it('sudut 6–12° tetap diproses tapi keyakinan turun dan ada peringatan', () => {
+    const straight = analyze(BASE)
+    const r = analyze(make(rotate(8)))
+    expect(r.warnings).toContain(POSE_WARNING)
+    const order = ['tinggi', 'sedang', 'rendah']
+    expect(order.indexOf(r.shape.confidence)).toBe(Math.min(2, order.indexOf(straight.shape.confidence) + 1))
+  })
+
+  it('menolak tanpa wajah, lebih dari satu wajah, dan wajah terlalu kecil', () => {
+    expect(() => analyzeFrames([{ faces: [], width: 1000, height: 1000 }], 'upload')).toThrow(FaceAnalysisError)
+    expect(() => analyzeFrames([{ faces: [BASE, BASE], width: 1000, height: 1000 }], 'upload')).toThrow(/lebih dari satu/)
+    const small = BASE.map((p) => ({ ...p, x: 0.5 + (p.x - 0.5) * 0.3, y: 0.5 + (p.y - 0.5) * 0.3, z: (p.z ?? 0) * 0.3 }))
+    expect(() => analyze(small)).toThrow(/terlalu kecil/)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Multi-frame
+// ---------------------------------------------------------------------------
+
+describe('multi-frame (kamera)', () => {
+  const jitter = (seed: number) => {
+    const g = rng(seed)
+    return BASE.map((p) => ({ x: p.x + g.normal() * 0.0006, y: p.y + g.normal() * 0.0006, z: p.z }))
+  }
+
+  it('15 frame stabil → median, ketidakpastian ≥ 1, jumlah frame dicatat', () => {
+    const r = analyzeFrames(Array.from({ length: 15 }, (_, i) => frame(jitter(i + 1))), 'camera')
+    expect(r.uncertainty).toBeGreaterThanOrEqual(1)
+    expect(r.rawMetrics.frameCount).toBe(15)
+    expect(r.rawMetrics.validFrames).toBe(15)
+    expect(r.rawMetrics.source).toBe('camera')
+    expect(r.shape.primary).toBe('oval')
+  })
+
+  it('wajah bergerak (σ R1 > 0,04) → ditolak', () => {
+    const frames = Array.from({ length: 15 }, (_, i) => frame(make(vScale(i % 2 ? 1.0 : 1.12))))
+    expect(() => analyzeFrames(frames, 'camera')).toThrow(/bergerak/)
+  })
+
+  it('mayoritas frame tanpa wajah → alasan terbanyak dilaporkan', () => {
+    const frames = [frame(BASE), ...Array.from({ length: 14 }, () => ({ faces: [], width: 1000, height: 1000 }))]
+    expect(() => analyzeFrames(frames, 'camera')).toThrow(/tidak terdeteksi/)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 5. Sebaran populasi sintetis
+// ---------------------------------------------------------------------------
+
+describe('5. sebaran populasi sintetis (5.000 wajah, seed tetap)', () => {
+  it('tidak ada bentuk > 55%, tiap bentuk ≥ 3%, level B terbanyak', () => {
+    const g = rng(20240611)
+    const P = FACE_CONFIG.population
+    const shapes: Record<string, number> = {}
+    const levels: Record<string, number> = {}
+    const N = 5000
+    for (let i = 0; i < N; i++) {
+      const ratios = {
+        R1: P.R1.mu + g.normal() * P.R1.sigma,
+        R2: P.R2.mu + g.normal() * P.R2.sigma,
+        R3: P.R3.mu + g.normal() * P.R3.sigma,
+        R4: P.R4.mu + g.normal() * P.R4.sigma,
+        R5: P.R5.mu + g.normal() * P.R5.sigma,
+      }
+      const proportions = {} as Record<ProportionKey, number>
+      for (const k of Object.keys(FACE_CONFIG.proportions) as ProportionKey[]) {
+        const spec = FACE_CONFIG.proportions[k]
+        const ideal = spec.ideal === 'muR1' ? P.R1.mu : spec.ideal
+        const sigma = spec.sigma === 'sigmaR1' ? P.R1.sigma : spec.sigma
+        proportions[k] = k === 'P6' ? ratios.R1 : ideal + g.normal() * sigma
+      }
+      // Asimetri populasi: log-normal di sekitar median A
+      const aSymmetry = FACE_CONFIG.symmetry.aMedian * Math.exp(g.normal() * 0.35)
+      const core: CoreMetrics = { ratios, aSymmetry, proportions }
+      const s = scoreMetrics(core)
+      shapes[s.ranked[0]] = (shapes[s.ranked[0]] ?? 0) + 1
+      levels[s.level] = (levels[s.level] ?? 0) + 1
+    }
+    const pct = (o: Record<string, number>) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, Math.round((v / N) * 1000) / 10]))
+    console.log('[populasi] bentuk %:', JSON.stringify(pct(shapes)))
+    console.log('[populasi] level %:', JSON.stringify(pct(levels)))
+    for (const shape of ['oval', 'round', 'square', 'heart', 'oblong', 'diamond']) {
+      expect((shapes[shape] ?? 0) / N).toBeGreaterThanOrEqual(0.03)
+      expect((shapes[shape] ?? 0) / N).toBeLessThanOrEqual(0.55)
+    }
+    const topLevel = Object.entries(levels).sort((a, b) => b[1] - a[1])[0][0]
+    expect(topLevel).toBe('B')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 7. Largest remainder & fungsi kecil
+// ---------------------------------------------------------------------------
+
+describe('7. normalizeToPercent (largest remainder)', () => {
+  it('total selalu tepat 100', () => {
+    const g = rng(7)
+    for (let i = 0; i < 500; i++) {
+      const v = { a: g.uniform(), b: g.uniform(), c: g.uniform(), d: g.uniform(), e: g.uniform(), f: g.uniform() }
+      expect(sum(normalizeToPercent(v))).toBe(100)
+    }
     expect(sum(normalizeToPercent({ a: 0, b: 0, c: 0 }))).toBe(100)
-  })
-  it('mempertahankan urutan nilai', () => {
-    const p = normalizeToPercent({ a: 5, b: 3, c: 2 })
-    expect(p).toEqual({ a: 50, b: 30, c: 20 })
+    expect(normalizeToPercent({ a: 5, b: 3, c: 2 })).toEqual({ a: 50, b: 30, c: 20 })
   })
 })
 
-describe('ratiosToShapeScores', () => {
-  const shapes = Object.keys(SHAPE_PROFILES) as FaceShape[]
-
-  it.each(shapes)('rasio ideal %s menghasilkan bentuk tersebut sebagai tertinggi', (shape) => {
-    const scores = ratiosToShapeScores(SHAPE_PROFILES[shape])
-    expect(sum(scores)).toBe(100)
-    expect(rankShapes(scores)[0]).toBe(shape)
-    Object.values(scores).forEach((v) => {
-      expect(Number.isInteger(v)).toBe(true)
-      expect(v).toBeGreaterThanOrEqual(0)
-    })
+describe('level & label', () => {
+  it('batas level Sempurna–D', () => {
+    const cases: Array<[number, number, number, LevelV2]> = [
+      [96, 95, 97, 'Sempurna'],
+      [96, 90, 99, 'S'], // ≥ 95 tapi simetri < 92
+      [88, 80, 80, 'S'],
+      [87.99, 80, 80, 'A'],
+      [78, 70, 70, 'A'],
+      [62, 60, 60, 'B'],
+      [61.99, 60, 60, 'C'],
+      [45, 40, 40, 'C'],
+      [44.9, 40, 40, 'D'],
+    ]
+    for (const [b, s, p, expected] of cases) expect(levelFor(b, s, p)).toBe(expected)
   })
 
-  it('wajah sangat panjang condong ke lonjong, wajah pendek & lebar ke bulat/kotak', () => {
-    expect(rankShapes(ratiosToShapeScores({ R1: 1.8, R2: 0.84, R3: 0.82, R4: 0.22 }))[0]).toBe('oblong')
-    expect(['round', 'square']).toContain(rankShapes(ratiosToShapeScores({ R1: 1.1, R2: 0.84, R3: 0.88, R4: 0.25 }))[0])
-  })
-
-  it('k lebih besar membuat distribusi lebih tajam', () => {
-    const r = { R1: 1.42, R2: 0.8, R3: 0.77, R4: 0.21 }
-    const soft = ratiosToShapeScores(r, 4)
-    const sharp = ratiosToShapeScores(r, 30)
-    const top = rankShapes(sharp)[0]
-    expect(sharp[top]).toBeGreaterThan(soft[top])
-  })
-})
-
-describe('skor & level', () => {
-  it('skor wajah dibatasi 60–98', () => {
-    expect(computeFaceScore(0, 0)).toBe(60)
-    expect(computeFaceScore(100, 100)).toBe(98)
-    expect(computeFaceScore(80, 70)).toBe(75)
-  })
-  it('batas level S/A/B/C', () => {
-    expect(scoreToLevel(98)).toBe('S')
-    expect(scoreToLevel(90)).toBe('S')
-    expect(scoreToLevel(89)).toBe('A')
-    expect(scoreToLevel(80)).toBe('A')
-    expect(scoreToLevel(79)).toBe('B')
-    expect(scoreToLevel(70)).toBe('B')
-    expect(scoreToLevel(69)).toBe('C')
-  })
-})
-
-describe('analyzeFaces (model wajah kanonik MediaPipe)', () => {
-  it('menghasilkan hasil valid untuk wajah rata-rata', () => {
-    const r = analyzeFaces([canonicalFace], 1000, 1000)
-    expect(sum(r.shapeScores)).toBe(100)
-    expect(r.faceShape).toBe(rankShapes(r.shapeScores)[0])
-    expect(r.symmetryScore).toBeGreaterThanOrEqual(95) // model kanonik simetris sempurna
-    expect(r.faceScore).toBeGreaterThanOrEqual(60)
-    expect(r.faceScore).toBeLessThanOrEqual(98)
-    // Rasio wajah rata-rata setelah kalibrasi berada di sekitar oval
-    expect(r.measurements.ratios.R1).toBeGreaterThan(1.3)
-    expect(r.measurements.ratios.R1).toBeLessThan(1.5)
-    expect(['oval', 'diamond', 'heart']).toContain(r.faceShape)
-  })
-
-  it('menolak foto tanpa wajah dan lebih dari satu wajah', () => {
-    expect(() => analyzeFaces([], 1000, 1000)).toThrow(FaceAnalysisError)
-    expect(() => analyzeFaces([canonicalFace, canonicalFace], 1000, 1000)).toThrow(/lebih dari satu/)
-  })
-
-  it('menolak wajah yang terlalu menoleh', () => {
-    const turned = canonicalFace.map((p, i) => (i === 1 ? { ...p, x: p.x + 0.08 } : p))
-    expect(() => analyzeFaces([turned], 1000, 1000)).toThrow(/menoleh/)
-  })
-
-  it('menolak kepala yang terlalu miring', () => {
-    const a = (30 * Math.PI) / 180
-    const tilted = canonicalFace.map((p) => {
-      const dx = p.x - 0.5
-      const dy = p.y - 0.5
-      return { x: 0.5 + dx * Math.cos(a) - dy * Math.sin(a), y: 0.5 + dx * Math.sin(a) + dy * Math.cos(a) }
-    })
-    expect(() => analyzeFaces([tilted], 1000, 1000)).toThrow(/miring/)
-  })
-
-  it('menolak wajah yang terlalu kecil', () => {
-    const small = canonicalFace.map((p) => ({ x: 0.5 + (p.x - 0.5) * 0.3, y: 0.5 + (p.y - 0.5) * 0.3 }))
-    expect(() => analyzeFaces([small], 1000, 1000)).toThrow(/terlalu kecil/)
+  it('keyakinan rendah → label "Kombinasi …"', () => {
+    expect(shapeLabel(['oval', 'heart'], 'rendah')).toBe('Kombinasi Oval–Hati')
+    expect(shapeLabel(['oval', 'heart'], 'tinggi')).toBe('Oval')
+    expect(rankShapes({ oval: 40, round: 10, square: 10, heart: 30, oblong: 5, diamond: 5 }).slice(0, 2)).toEqual(['oval', 'heart'])
   })
 })

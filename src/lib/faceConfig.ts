@@ -1,0 +1,260 @@
+/**
+ * Konstanta analisis wajah v2 ("Jujur & Terkalibrasi").
+ *
+ * SEMUA angka ajaib ada di sini agar bisa dikalibrasi ulang tanpa menyentuh logika.
+ * Nilai bertanda `TODO: kalibrasi` masih sementara — jalankan `npm run calibrate`
+ * dengan data hasil v2 nyata (export dari panel admin) untuk mendapat usulan nilai baru.
+ */
+import type { FaceShape } from './types'
+
+export const ALGORITHM_VERSION = 'v2' as const
+export type AlgorithmVersion = typeof ALGORITHM_VERSION
+
+export type RatioKey = 'R1' | 'R2' | 'R3' | 'R4' | 'R5'
+export type ProportionKey = 'P1' | 'P2' | 'P3' | 'P4' | 'P5' | 'P6'
+export type Confidence = 'tinggi' | 'sedang' | 'rendah'
+export type LevelV2 = 'Sempurna' | 'S' | 'A' | 'B' | 'C' | 'D'
+
+export interface FaceConfig {
+  /** Indeks landmark MediaPipe (diverifikasi terhadap canonical_face_model.obj). */
+  landmarks: {
+    top: number
+    chin: number
+    foreheadA: number
+    foreheadB: number
+    cheekA: number
+    cheekB: number
+    jawA: number
+    jawB: number
+    chinA: number
+    chinB: number
+    irisA: number
+    irisB: number
+    exocanthionA: number
+    exocanthionB: number
+    endocanthionA: number
+    endocanthionB: number
+    glabella: number
+    subnasale: number
+    upperLipInner: number
+    lowerLipInner: number
+    alareA: number
+    alareB: number
+    mouthA: number
+    mouthB: number
+    /** Titik garis tengah untuk mencari bidang tengah wajah (least squares). */
+    midline: number[]
+    /** Pasangan kiri-kanan untuk simetri metode cermin. */
+    symmetryPairs: Array<[number, number]>
+    /** Titik kaku (tidak ikut bergerak saat bicara/senyum) untuk estimasi pose. */
+    poseAnchors: number[]
+  }
+  /** Rata-rata (μ) & simpangan baku (σ) populasi tiap rasio. */
+  population: Record<RatioKey, { mu: number; sigma: number }>
+  /** Aturan keanggotaan bentuk wajah berbasis ciri (z-score). */
+  shapeRules: {
+    sigmoidSlope: number
+    lonjongZ1: number
+    bulatZ1: number
+    kotakZ3: number
+    kotakZ1: number
+    hatiZ2: number
+    hatiZ3: number
+    diamondZ2: number
+    diamondZ3: number
+    /** Lebar sebaran "Oval" di ruang z (spesifikasi: 1,0). */
+    ovalSpread: number
+  }
+  confidence: { highGap: number; mediumGap: number }
+  symmetry: { aMedian: number; k: number }
+  proportions: Record<ProportionKey, { ideal: number | 'muR1'; sigma: number | 'sigmaR1'; label: string }>
+  balance: { symmetryWeight: number; proportionWeight: number }
+  levels: {
+    sempurna: { score: number; symmetry: number; proportion: number }
+    S: number
+    A: number
+    B: number
+    C: number
+  }
+  validation: {
+    minFaceWidthRatio: number
+    maxYaw: number
+    maxPitch: number
+    maxRoll: number
+    /** Di atas sudut ini (tapi di bawah batas tolak) hasil tetap diproses dengan peringatan. */
+    warnAngle: number
+  }
+  multiFrame: {
+    cameraFrames: number
+    cameraDurationMs: number
+    /** Frame valid minimal (proporsi dari frame yang diambil). */
+    minValidFraction: number
+    maxFrameStd: { R1: number }
+  }
+  /** Ketidakpastian default bila hanya ada satu foto (upload). */
+  singleFrameUncertainty: { balance: number }
+  matching: {
+    weightFace: number
+    weightHair: number
+    weightPref: number
+    shapeMatch: number
+    shapeMismatch: number
+    hairMatch: number
+    hairAll: number
+    hairMismatch: number
+    prefTag: number
+    prefOccupationPrimary: number
+    prefOccupationSecondary: number
+    prefGenderSpecific: number
+    prefBebas: number
+  }
+  /** Tingkat sebaran level yang ditargetkan (dipakai scripts/calibrate.ts). */
+  targetLevelDistribution: Record<'SPlus' | 'A' | 'B' | 'C' | 'D', number>
+}
+
+export const FACE_CONFIG: FaceConfig = {
+  landmarks: {
+    top: 10, // dahi atas (garis tengah)
+    chin: 152, // ujung dagu (menton)
+    foreheadA: 54, // dahi lateral atas
+    foreheadB: 284,
+    cheekA: 234, // titik terluar wajah setinggi tulang pipi
+    cheekB: 454,
+    jawA: 172, // rahang bawah
+    jawB: 397,
+    chinA: 148, // samping dagu
+    chinB: 377,
+    irisA: 468, // pusat iris → IOD
+    irisB: 473,
+    // Koreksi indeks dari spesifikasi (diverifikasi pada canonical_face_model.obj):
+    // - Sudut mata 33/133 & 263/362 berada di garis kelopak, bukan ujung canthus →
+    //   wajah rata-rata memberi P3 = 1,40 (seharusnya ≈1). Pakai titik mesh terluar/terdalam:
+    //   exocanthion 130/359, endocanthion 243/463 → P3 = 1,05.
+    exocanthionA: 130,
+    exocanthionB: 359,
+    endocanthionA: 243,
+    endocanthionB: 463,
+    // - Batas atas sepertiga tengah wajah (Farkas) adalah glabella (P9), bukan pangkal hidung
+    //   P168 → wajah rata-rata P1 = 0,72 dengan 168, 0,93 dengan 9.
+    glabella: 9,
+    subnasale: 2, // bawah hidung
+    upperLipInner: 13,
+    lowerLipInner: 14,
+    // - Alare = titik cuping hidung paling lateral → 129/358 (terlebar), bukan 64/294.
+    alareA: 129,
+    alareB: 358,
+    mouthA: 61, // sudut bibir
+    mouthB: 291,
+    midline: [10, 151, 9, 168, 6, 197, 195, 5, 4, 1, 2, 0, 17, 152],
+    symmetryPairs: [
+      [33, 263], // sudut mata luar
+      [133, 362], // sudut mata dalam
+      [159, 386], // kelopak atas
+      [145, 374], // kelopak bawah
+      [70, 300], // alis luar
+      [105, 334], // alis tengah
+      [107, 336], // alis dalam
+      [54, 284], // dahi
+      [21, 251], // pelipis
+      [234, 454], // tulang pipi
+      [116, 345], // pipi atas
+      [50, 280], // pipi tengah
+      [64, 294], // cuping hidung
+      [61, 291], // sudut bibir
+      [58, 288], // pipi bawah
+      [172, 397], // rahang
+      [136, 365], // sudut rahang
+      [148, 377], // samping dagu
+    ],
+    poseAnchors: [
+      10, 151, 9, 168, 6, 197, 195, 5, 4, 1, 33, 133, 362, 263, 159, 386, 145, 374, 70, 300, 105, 334, 107, 336, 54, 284, 21,
+      251, 234, 454, 127, 356, 116, 345, 50, 280, 129, 358,
+    ],
+  },
+
+  // μ dihitung dari wajah kanonik MediaPipe (src/lib/canonicalFace.json) memakai pipeline v2.
+  // σ adalah nilai awal dari spesifikasi.
+  population: {
+    R1: { mu: 1.1525, sigma: 0.07 }, // TODO: kalibrasi
+    R2: { mu: 0.8193, sigma: 0.04 }, // TODO: kalibrasi
+    R3: { mu: 0.7751, sigma: 0.045 }, // TODO: kalibrasi
+    R4: { mu: 0.2177, sigma: 0.03 }, // TODO: kalibrasi
+    R5: { mu: 132.19, sigma: 6 }, // sudut rahang (derajat) — TODO: kalibrasi
+  },
+
+  shapeRules: {
+    sigmoidSlope: 3,
+    lonjongZ1: 1.0,
+    bulatZ1: 0.75,
+    kotakZ3: 0.75,
+    kotakZ1: 0.25,
+    hatiZ2: 0.5,
+    hatiZ3: 0.5,
+    diamondZ2: 0.75,
+    diamondZ3: 0.25,
+    // Spesifikasi = 1,0 → simulasi 20.000 wajah acak memberi Oval 57,6% (> target 55%).
+    // 0,85 → Oval ±53%, bentuk lain 4–20%. TODO: kalibrasi dengan data nyata.
+    ovalSpread: 0.85,
+  },
+
+  confidence: { highGap: 25, mediumGap: 10 },
+
+  // Simetri = 100 · e^(−k·(A/A_med)²); k = ln(100/60) → wajah dengan A median mendapat 60.
+  symmetry: { aMedian: 0.025, k: Math.log(100 / 60) }, // aMedian: TODO: kalibrasi
+
+  proportions: {
+    P1: { ideal: 1.0, sigma: 0.1, label: 'Wajah tengah : bawah' }, // σ: TODO: kalibrasi
+    P2: { ideal: 0.5, sigma: 0.08, label: 'Bibir atas : bibir bawah + dagu' }, // σ: TODO: kalibrasi
+    P3: { ideal: 1.0, sigma: 0.12, label: 'Jarak antar mata : lebar mata' }, // σ: TODO: kalibrasi
+    P4: { ideal: 1.0, sigma: 0.12, label: 'Lebar hidung : jarak antar mata' }, // σ: TODO: kalibrasi
+    P5: { ideal: 1.5, sigma: 0.15, label: 'Lebar mulut : lebar hidung' }, // σ: TODO: kalibrasi
+    P6: { ideal: 'muR1', sigma: 'sigmaR1', label: 'Panjang : lebar wajah' },
+  },
+
+  balance: { symmetryWeight: 0.5, proportionWeight: 0.5 },
+
+  levels: {
+    sempurna: { score: 95, symmetry: 92, proportion: 92 },
+    S: 88,
+    A: 78,
+    B: 62,
+    C: 45,
+  },
+
+  validation: {
+    minFaceWidthRatio: 0.18,
+    maxYaw: 12,
+    maxPitch: 12,
+    maxRoll: 10,
+    warnAngle: 6,
+  },
+
+  multiFrame: {
+    cameraFrames: 15,
+    cameraDurationMs: 1000,
+    minValidFraction: 0.5,
+    maxFrameStd: { R1: 0.04 },
+  },
+
+  singleFrameUncertainty: { balance: 5 }, // TODO: kalibrasi (bandingkan beberapa foto orang yang sama)
+
+  matching: {
+    weightFace: 0.6,
+    weightHair: 0.25,
+    weightPref: 0.15,
+    shapeMatch: 1.0,
+    shapeMismatch: 0.2,
+    hairMatch: 1.0,
+    hairAll: 0.7,
+    hairMismatch: 0.3,
+    prefTag: 1,
+    prefOccupationPrimary: 1,
+    prefOccupationSecondary: 0.5,
+    prefGenderSpecific: 0.25,
+    prefBebas: 0.7,
+  },
+
+  targetLevelDistribution: { SPlus: 0.05, A: 0.2, B: 0.45, C: 0.25, D: 0.05 },
+}
+
+export const FACE_SHAPE_ORDER: FaceShape[] = ['oval', 'round', 'square', 'heart', 'oblong', 'diamond']

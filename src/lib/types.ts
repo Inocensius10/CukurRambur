@@ -5,7 +5,8 @@ export type HairType = 'straight' | 'wavy' | 'curly' | 'coily'
 export type HairThickness = 'thin' | 'medium' | 'thick'
 export type HairLength = 'short' | 'medium' | 'long'
 export type StyleTag = 'formal' | 'kasual' | 'trendi' | 'bebas'
-export type Level = 'S' | 'A' | 'B' | 'C'
+/** v1 hanya memakai S/A/B/C; v2 menambah Sempurna & D. */
+export type Level = 'Sempurna' | 'S' | 'A' | 'B' | 'C' | 'D'
 export type Maintenance = 'rendah' | 'sedang' | 'tinggi'
 
 export type ShapeScores = Record<FaceShape, number>
@@ -50,8 +51,12 @@ export interface Measurements {
   cheekboneWidth: number
   jawWidth: number
   chinWidth: number
-  ratios: { R1: number; R2: number; R3: number; R4: number }
-  thirds: { upper: number; middle: number; lower: number }
+  /** v2: 'IOD' (dinormalisasi jarak pusat iris); v1: piksel */
+  unit?: 'IOD' | 'px'
+  /** R5 (sudut rahang, derajat) hanya ada di v2 */
+  ratios: { R1: number; R2: number; R3: number; R4: number; R5?: number }
+  /** Hanya ada di hasil v1 */
+  thirds?: { upper: number; middle: number; lower: number }
   imageWidth: number
   imageHeight: number
 }
@@ -69,6 +74,10 @@ export interface Analysis {
   measurements: Measurements
   recommended_ids: string[]
   created_at: string
+  /** null = hasil lama (anggap v1) */
+  algorithm_version?: string | null
+  raw_metrics?: import('./faceAnalysis').RawMetrics | null
+  confidence?: 'tinggi' | 'sedang' | 'rendah' | null
 }
 
 export interface Hairstyle {

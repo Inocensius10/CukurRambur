@@ -3,7 +3,7 @@
  * Model & WASM diunduh sekali lalu di-cache oleh browser.
  */
 import type { FaceLandmarker } from '@mediapipe/tasks-vision'
-import { FaceAnalysisError, type Point } from './faceAnalysis'
+import { FaceAnalysisError, type FrameInput, type Point } from './faceAnalysis'
 
 const WASM_URL = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${__MEDIAPIPE_VERSION__}/wasm`
 export const MODEL_URL =
@@ -24,7 +24,8 @@ export function loadFaceLandmarker(): Promise<FaceLandmarker> {
           minFaceDetectionConfidence: 0.5,
           minFacePresenceConfidence: 0.5,
           outputFaceBlendshapes: false,
-          outputFacialTransformationMatrixes: false,
+          // Matrix pose dicatat di raw_metrics.poseMediapipe untuk verifikasi/kalibrasi
+          outputFacialTransformationMatrixes: true,
         })
       // CPU paling stabil di semua browser (termasuk Safari iOS) untuk satu gambar.
       try {
@@ -45,11 +46,15 @@ export function loadFaceLandmarker(): Promise<FaceLandmarker> {
   return landmarkerPromise
 }
 
-/** Deteksi landmark wajah pada gambar. Mengembalikan daftar wajah (masing-masing 478 titik). */
-export async function detectFaceLandmarks(image: HTMLImageElement | HTMLCanvasElement): Promise<Point[][]> {
+/** Deteksi landmark wajah pada satu gambar/frame → input untuk analyzeFrames(). */
+export async function detectFrame(image: HTMLImageElement | HTMLCanvasElement): Promise<FrameInput> {
   const landmarker = await loadFaceLandmarker()
   const result = landmarker.detect(image)
-  return result.faceLandmarks.map((face) => face.map((p) => ({ x: p.x, y: p.y, z: p.z })))
+  const width = image instanceof HTMLImageElement ? image.naturalWidth : image.width
+  const height = image instanceof HTMLImageElement ? image.naturalHeight : image.height
+  const faces: Point[][] = result.faceLandmarks.map((face) => face.map((p) => ({ x: p.x, y: p.y, z: p.z })))
+  const matrix = result.facialTransformationMatrixes?.[0]?.data
+  return { faces, width, height, matrix: matrix ? Array.from(matrix) : null }
 }
 
 export interface MeshConnections {

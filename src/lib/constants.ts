@@ -102,18 +102,33 @@ export const MAINTENANCE_LABEL: Record<Maintenance, string> = {
 }
 export const MAINTENANCES = Object.keys(MAINTENANCE_LABEL) as Maintenance[]
 
+export const LEVELS: Level[] = ['Sempurna', 'S', 'A', 'B', 'C', 'D']
+
 export const LEVEL_DESCRIPTION: Record<Level, string> = {
-  S: 'Luar biasa — proporsi & simetri sangat seimbang',
-  A: 'Sangat baik — proporsi wajah harmonis',
-  B: 'Baik — proporsi wajah cukup seimbang',
-  C: 'Cukup — gaya rambut yang tepat akan sangat membantu',
+  Sempurna: 'Sangat langka — simetri dan proporsi hampir ideal di semua ukuran',
+  S: 'Istimewa — keseimbangan jauh di atas kebanyakan orang',
+  A: 'Sangat baik — lebih seimbang dari rata-rata',
+  B: 'Baik — keseimbangan wajah umumnya berada di level ini',
+  C: 'Cukup — beberapa rasio menyimpang dari ideal; gaya rambut yang tepat bisa menyeimbangkan',
+  D: 'Beberapa rasio cukup jauh dari ideal (atau foto kurang ideal) — coba foto ulang dengan pencahayaan merata',
 }
 
 export const LEVEL_COLOR: Record<Level, string> = {
+  Sempurna: 'from-fuchsia-300 via-amber-200 to-yellow-400 text-neutral-900',
   S: 'from-amber-300 to-yellow-500 text-neutral-900',
   A: 'from-emerald-300 to-emerald-500 text-neutral-900',
   B: 'from-sky-300 to-sky-500 text-neutral-900',
   C: 'from-neutral-300 to-neutral-500 text-neutral-900',
+  D: 'from-stone-500 to-stone-700 text-white',
 }
+
+export const CONFIDENCE_LABEL: Record<'tinggi' | 'sedang' | 'rendah', string> = {
+  tinggi: 'Keyakinan tinggi',
+  sedang: 'Keyakinan sedang',
+  rendah: 'Keyakinan rendah',
+}
+
+export const BALANCE_SCORE_LABEL = 'Skor Keseimbangan Proporsi'
+export const BALANCE_SCORE_CAPTION = 'Mengukur simetri dan rasio geometris wajah, bukan tingkat ketampanan.'
 
 export const DISCLAIMER = 'Hasil analisis bersifat simulasi dan hanya sebagai referensi gaya.'

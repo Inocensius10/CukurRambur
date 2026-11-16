@@ -4,7 +4,7 @@ import { Link } from 'react-router-dom'
 import { Bar, BarChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import LevelBadge from '../components/LevelBadge'
 import { EmptyState, ErrorBox, FullPageLoader, PageHeader } from '../components/ui'
-import { FACE_SHAPE_COLOR, FACE_SHAPE_LABEL, FACE_SHAPES, GENDER_LABEL, OCCUPATIONS } from '../lib/constants'
+import { FACE_SHAPE_COLOR, FACE_SHAPE_LABEL, FACE_SHAPES, GENDER_LABEL, LEVELS, OCCUPATIONS } from '../lib/constants'
 import { formatDate } from '../lib/format'
 import { friendlyError, supabase } from '../lib/supabase'
 import type { Analysis, FaceShape, Profile } from '../lib/types'
@@ -60,7 +60,7 @@ export default function AdminDashboard() {
       .sort((a, b) => b.value - a.value)
     const weekAgo = Date.now() - 7 * 864e5
     const lastWeek = analyses.filter((a) => new Date(a.created_at).getTime() >= weekAgo).length
-    const levels = (['S', 'A', 'B', 'C'] as const).map((l) => ({ name: l, value: analyses.filter((a) => a.level === l).length }))
+    const levels = LEVELS.map((l) => ({ name: l, value: analyses.filter((a) => a.level === l).length }))
     return { byShape, avg, genders, occupations, lastWeek, levels }
   }, [profiles, analyses])
 
@@ -105,7 +105,7 @@ export default function AdminDashboard() {
 
         <section className="card">
           <h2 className="mb-3 text-2xl text-white">Distribusi Level</h2>
-          <div className="grid grid-cols-4 gap-3">
+          <div className="grid grid-cols-3 gap-3 sm:grid-cols-6">
             {stats.levels.map((l) => (
               <div key={l.name} className="flex flex-col items-center gap-2 rounded-xl bg-ink-800 p-3">
                 <LevelBadge level={l.name} size="sm" />

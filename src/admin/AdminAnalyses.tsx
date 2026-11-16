@@ -1,18 +1,21 @@
-import { Download, ExternalLink, ScanFace } from 'lucide-react'
+import { Download, ExternalLink, FlaskConical, ScanFace } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import LevelBadge from '../components/LevelBadge'
 import { EmptyState, ErrorBox, FullPageLoader, PageHeader } from '../components/ui'
+import { CALIBRATION_COLUMNS, toCalibrationRow } from '../lib/calibration'
 import { downloadCsv, toCsv } from '../lib/csv'
-import { FACE_SHAPE_LABEL, FACE_SHAPES } from '../lib/constants'
+import { FACE_SHAPE_LABEL, FACE_SHAPES, LEVELS } from '../lib/constants'
 import { formatDate } from '../lib/format'
 import { friendlyError, supabase } from '../lib/supabase'
+import { useToast } from '../hooks/useToast'
 import type { Analysis, Profile } from '../lib/types'
 
 type Row = Analysis & { profiles: Pick<Profile, 'full_name' | 'email' | 'gender' | 'age' | 'occupation'> | null }
 const PAGE_SIZE = 25
 
 export default function AdminAnalyses() {
+  const toast = useToast()
   const [rows, setRows] = useState<Row[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -68,13 +71,29 @@ export default function AdminAnalyses() {
       skor_simetri: r.symmetry_score,
       skor_proporsi: r.proportion_score,
       level: r.level,
+      versi_rumus: r.algorithm_version ?? 'v1',
+      keyakinan: r.confidence ?? '',
       rasio_R1: r.measurements?.ratios?.R1 ?? '',
       rasio_R2: r.measurements?.ratios?.R2 ?? '',
       rasio_R3: r.measurements?.ratios?.R3 ?? '',
       rasio_R4: r.measurements?.ratios?.R4 ?? '',
+      sudut_rahang_R5: r.measurements?.ratios?.R5 ?? '',
       jumlah_rekomendasi: r.recommended_ids?.length ?? 0,
     }))
     downloadCsv(`cukurai-analisis-${new Date().toISOString().slice(0, 10)}.csv`, toCsv(data))
+  }
+
+  const v2Count = rows.filter((r) => r.algorithm_version === 'v2' && r.raw_metrics).length
+
+  /** CSV raw_metrics semua hasil v2 → bahan `npm run calibrate`. */
+  const exportCalibration = () => {
+    const data = rows.map(toCalibrationRow).filter((x): x is Record<string, unknown> => x !== null)
+    if (data.length === 0) {
+      toast('Belum ada hasil analisis versi v2 untuk dikalibrasi.', 'info')
+      return
+    }
+    downloadCsv(`cukurai-kalibrasi-v2-${new Date().toISOString().slice(0, 10)}.csv`, toCsv(data, [...CALIBRATION_COLUMNS]))
+    toast(`${data.length} baris data kalibrasi diekspor`)
   }
 
   if (loading) return <FullPageLoader label="Memuat analisis…" />
@@ -86,9 +105,14 @@ export default function AdminAnalyses() {
         title="Hasil Analisis"
         subtitle={`${filtered.length} dari ${rows.length} analisis`}
         action={
-          <button className="btn btn-secondary btn-sm" onClick={exportCsv} disabled={filtered.length === 0}>
-            <Download className="h-4 w-4" /> Export CSV
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <button className="btn btn-secondary btn-sm" onClick={exportCalibration} title="raw_metrics semua hasil v2 untuk scripts/calibrate.ts">
+              <FlaskConical className="h-4 w-4" /> Export data kalibrasi ({v2Count})
+            </button>
+            <button className="btn btn-secondary btn-sm" onClick={exportCsv} disabled={filtered.length === 0}>
+              <Download className="h-4 w-4" /> Export CSV
+            </button>
+          </div>
         }
       />
       <div className="mb-4 grid grid-cols-2 gap-3 md:grid-cols-5">
@@ -102,9 +126,9 @@ export default function AdminAnalyses() {
         </select>
         <select className="input" value={level} onChange={(e) => setLevel(e.target.value)}>
           <option value="">Semua level</option>
-          {['S', 'A', 'B', 'C'].map((l) => (
+          {LEVELS.map((l) => (
             <option key={l} value={l}>
-              Level {l}
+              {l === 'Sempurna' ? 'Sempurna' : `Level ${l}`}
             </option>
           ))}
         </select>

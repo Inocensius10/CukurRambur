@@ -1,5 +1,5 @@
 import { toPng } from 'html-to-image'
-import { Camera, Download, Info, Ruler, Sparkles, Trash2 } from 'lucide-react'
+import { AlertTriangle, Camera, Download, Info, Ruler, ShieldCheck, Sparkles, Trash2 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import CompareModal from '../components/CompareModal'
@@ -11,11 +11,20 @@ import { EmptyState, ErrorBox, FullPageLoader, Spinner } from '../components/ui'
 import { useAuth } from '../hooks/useAuth'
 import { useFavorites } from '../hooks/useFavorites'
 import { useToast } from '../hooks/useToast'
-import { DISCLAIMER, FACE_SHAPE_DESCRIPTION, FACE_SHAPE_LABEL, LEVEL_DESCRIPTION } from '../lib/constants'
+import {
+  BALANCE_SCORE_CAPTION,
+  BALANCE_SCORE_LABEL,
+  CONFIDENCE_LABEL,
+  DISCLAIMER,
+  FACE_SHAPE_DESCRIPTION,
+  FACE_SHAPE_LABEL,
+  LEVEL_DESCRIPTION,
+} from '../lib/constants'
 import { rankShapes } from '../lib/faceAnalysis'
 import { formatDate } from '../lib/format'
 import { downloadDataUrl } from '../lib/image'
-import { notSuitableHairstyles, recommendHairstyles, type ScoredHairstyle } from '../lib/recommend'
+import { FACE_CONFIG, type ProportionKey } from '../lib/faceConfig'
+import { matchScore, notSuitableHairstyles, type ScoredHairstyle } from '../lib/recommend'
 import { SELFIE_BUCKET, friendlyError, getSelfieSignedUrl, supabase } from '../lib/supabase'
 import type { Analysis, Hairstyle, Profile } from '../lib/types'
 
@@ -107,19 +116,21 @@ export default function Result() {
   const recommendations: ScoredHairstyle[] = useMemo(() => {
     if (!analysis || !subject) return []
     const byId = new Map(hairstyles.map((h) => [h.id, h]))
-    const scored = new Map(recommendHairstyles(hairstyles, analysis.shape_scores, subject).map((s) => [s.hairstyle.id, s]))
+    // Kecocokan absolut dihitung ulang dari persentase bentuk wajah & profil saat ini
     return (analysis.recommended_ids ?? [])
-      .map((rid, i) => {
+      .map((rid): ScoredHairstyle | null => {
         const h = byId.get(rid)
         if (!h) return null
-        return scored.get(rid) ?? { hairstyle: h, score: 0, match: Math.max(86, 97 - i), viaSecondary: false }
+        const { match, breakdown } = matchScore(h, analysis.shape_scores, subject)
+        return { hairstyle: h, score: match, match, breakdown, viaSecondary: !h.face_shapes.includes(analysis.face_shape) }
       })
       .filter((x): x is ScoredHairstyle => x !== null)
+      .sort((a, b) => b.match - a.match)
   }, [analysis, hairstyles, subject])
 
   const notSuitable = useMemo(() => {
     if (!analysis) return []
-    return notSuitableHairstyles(hairstyles, analysis.face_shape, subject?.gender ?? null, analysis.recommended_ids)
+    return notSuitableHairstyles(hairstyles, analysis.face_shape, subject?.gender ?? null, analysis.recommended_ids, 3, subject ? { shapeScores: analysis.shape_scores, profile: subject } : undefined)
   }, [analysis, hairstyles, subject])
 
   // Kartu muncul satu per satu
@@ -186,6 +197,10 @@ export default function Result() {
   const ranked = rankShapes(analysis.shape_scores)
   const m = analysis.measurements
   const isOwner = analysis.user_id === profile?.id
+  // v2 menyimpan raw_metrics; hasil lama (v1) tidak punya label kombinasi/keyakinan/ketidakpastian
+  const raw = analysis.algorithm_version === 'v2' ? analysis.raw_metrics : null
+  const confidence = analysis.confidence ?? raw?.confidence ?? null
+  const label = raw?.shapeLabel ?? FACE_SHAPE_LABEL[analysis.face_shape]
 
   return (
     <div className="space-y-8">
@@ -210,16 +225,23 @@ export default function Result() {
             <div className="flex flex-wrap items-center gap-5">
               <div className="flex-1">
                 <p className="text-xs uppercase tracking-widest text-ink-400">Tipe Wajah</p>
-                <h1 className="text-gradient-gold text-6xl leading-none sm:text-7xl">{FACE_SHAPE_LABEL[analysis.face_shape]}</h1>
+                <h1 className={`text-gradient-gold leading-none ${label.length > 12 ? 'text-5xl sm:text-6xl' : 'text-6xl sm:text-7xl'}`}>{label}</h1>
                 <p className="mt-1 text-sm text-ink-300">
-                  {analysis.shape_scores[analysis.face_shape]}% kemiripan · kedua: {FACE_SHAPE_LABEL[ranked[1]]} {analysis.shape_scores[ranked[1]]}%
+                  {FACE_SHAPE_LABEL[analysis.face_shape]} {analysis.shape_scores[analysis.face_shape]}% · kedua: {FACE_SHAPE_LABEL[ranked[1]]} {analysis.shape_scores[ranked[1]]}%
                 </p>
+                {confidence && (
+                  <span
+                    className={`badge mt-2 ${confidence === 'tinggi' ? 'bg-emerald-500/15 text-emerald-300' : confidence === 'sedang' ? 'bg-amber-500/15 text-amber-300' : 'bg-ink-700 text-ink-300'}`}
+                  >
+                    <ShieldCheck className="h-3 w-3" /> {CONFIDENCE_LABEL[confidence]}
+                  </span>
+                )}
               </div>
               <LevelBadge level={analysis.level} />
             </div>
             <div className="grid gap-4 sm:grid-cols-[180px_1fr]">
               <div className="rounded-2xl bg-ink-850 p-3">
-                <ScoreGauge score={analysis.face_score} />
+                <ScoreGauge score={analysis.face_score} label={BALANCE_SCORE_LABEL} uncertainty={raw?.uncertainty} caption={BALANCE_SCORE_CAPTION} />
                 <div className="mt-3 grid grid-cols-2 gap-2 text-center text-xs">
                   <div className="rounded-lg bg-ink-800 p-2">
                     <div className="font-display text-2xl text-white">{analysis.symmetry_score}</div>
@@ -239,6 +261,12 @@ export default function Result() {
             <p className="text-sm text-ink-300">
               <b className="text-white">Level {analysis.level}:</b> {LEVEL_DESCRIPTION[analysis.level]}
             </p>
+            {raw?.warnings?.map((w) => (
+              <p key={w} className="flex items-center gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                <AlertTriangle className="h-4 w-4 shrink-0" /> {w}
+              </p>
+            ))}
+            {!raw && <p className="text-xs text-ink-400">Hasil ini dihitung dengan rumus versi lama (v1). Scan ulang untuk hasil dengan rumus terbaru.</p>}
           </div>
         </div>
         <p className="mt-4 text-center text-[11px] text-ink-400">{DISCLAIMER}</p>
@@ -281,7 +309,36 @@ export default function Result() {
               <dd className="text-right tabular-nums text-white">{m.ratios.R3.toFixed(2)}</dd>
               <dt className="text-ink-400">Dagu : rahang</dt>
               <dd className="text-right tabular-nums text-white">{m.ratios.R4.toFixed(2)}</dd>
+              {m.ratios.R5 !== undefined && (
+                <>
+                  <dt className="text-ink-400">Sudut rahang</dt>
+                  <dd className="text-right tabular-nums text-white">{m.ratios.R5.toFixed(0)}°</dd>
+                </>
+              )}
             </dl>
+            {raw && (
+              <>
+                <h3 className="mb-2 mt-5 text-xl text-white">Rincian Skor Proporsi</h3>
+                <ul className="space-y-1.5 text-sm">
+                  {(Object.keys(FACE_CONFIG.proportions) as ProportionKey[]).map((k) => {
+                    const score = raw.proportionScores?.[k]
+                    if (score === undefined) return null
+                    return (
+                      <li key={k} className="flex items-center gap-3">
+                        <span className="flex-1 text-ink-400">{FACE_CONFIG.proportions[k].label}</span>
+                        <div className="h-1.5 w-20 overflow-hidden rounded-full bg-ink-700">
+                          <div className="h-full rounded-full bg-gold-400" style={{ width: `${Math.round(score)}%` }} />
+                        </div>
+                        <span className="w-8 text-right tabular-nums text-white">{Math.round(score)}</span>
+                      </li>
+                    )
+                  })}
+                </ul>
+                <p className="mt-3 text-xs text-ink-400">
+                  Simetri {analysis.symmetry_score} · {raw.validFrames > 1 ? `median dari ${raw.validFrames} frame kamera` : '1 foto'}
+                </p>
+              </>
+            )}
           </section>
         )}
       </div>
@@ -327,7 +384,7 @@ export default function Result() {
           <p className="mb-4 text-sm text-ink-400">Gaya berikut sebaiknya dihindari untuk wajah {FACE_SHAPE_LABEL[analysis.face_shape].toLowerCase()}.</p>
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
             {notSuitable.map((n) => (
-              <HairstyleCard key={n.hairstyle.id} hairstyle={n.hairstyle} reason={n.reason} variant="not-suitable" />
+              <HairstyleCard key={n.hairstyle.id} hairstyle={n.hairstyle} reason={n.reason} match={n.match} variant="not-suitable" />
             ))}
           </div>
         </section>

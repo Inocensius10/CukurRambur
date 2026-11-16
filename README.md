@@ -50,6 +50,8 @@ npx supabase link --project-ref <project-ref-anda>
 npx supabase db push
 ```
 
+Lalu jalankan juga [`supabase/migrations/002_face_v2.sql`](supabase/migrations/002_face_v2.sql) dengan cara yang sama. File ini menambah kolom `algorithm_version`, `raw_metrics`, `confidence` (nullable) dan mengizinkan level baru **Sempurna** & **D** untuk rumus analisis v2. Data lama tidak diubah. Tanpa file ini, menyimpan hasil scan akan gagal dengan pesan "Database belum diperbarui untuk rumus v2".
+
 ### 2c. Pengaturan Auth (penting)
 
 Di **Authentication**:
@@ -91,6 +93,8 @@ Perintah lain:
 | `npm test` | Unit test (Vitest): analisis wajah, rekomendasi, parser nama file |
 | `npm run seed` | Import galeri dari folder `./gallery` (lihat §6) |
 | `npm run test:rls` | Uji otomatis RLS user A vs user B (lihat §7) |
+| `npm run lint` | ESLint (TypeScript + React Hooks) |
+| `npm run calibrate -- <file.csv>` | Usulan kalibrasi rumus wajah dari data nyata (lihat *Kalibrasi*) |
 
 > Kamera hanya bisa diakses lewat **HTTPS atau localhost**. Untuk mencoba dari HP di jaringan yang sama (`http://192.168.x.x:5173`), kamera akan diblokir browser — gunakan tombol **Unggah Foto**, atau deploy ke Vercel (HTTPS).
 
@@ -193,22 +197,34 @@ scripts/        seed-hairstyles.ts, test-rls.ts
 supabase/migrations/001_init.sql
 ```
 
-## Cara kerja analisis wajah
+## Cara kerja analisis wajah (v2 — "Jujur & Terkalibrasi")
 
-Landmark MediaPipe (478 titik) dikalikan ukuran gambar, lalu:
+Semua konstanta ada di [`src/lib/faceConfig.ts`](src/lib/faceConfig.ts); logika murni di [`src/lib/faceAnalysis.ts`](src/lib/faceAnalysis.ts). Setiap hasil disimpan bersama `algorithm_version = "v2"` dan `raw_metrics`.
 
-1. **Rasio**: `R1 = tinggi/lebarPipi`, `R2 = lebarDahi/lebarPipi`, `R3 = lebarRahang/lebarPipi`, `R4 = lebarDagu/lebarRahang` (titik 10↔152, 54↔284, 234↔454, 172↔397, 148↔377).
-2. **Jarak Euclidean berbobot** ke profil ideal tiap bentuk → **softmax** `exp(-k·jarak)` → dinormalisasi jadi persen bulat dengan total tepat 100.
-3. **Simetri**: jarak pasangan titik kiri/kanan ke garis tengah (10→152); bias akibat wajah sedikit menoleh dikompensasi dengan median.
-4. **Proporsi**: kedekatan R1 dengan 1,5 + keseimbangan tiga bagian wajah.
-5. **Skor wajah** = 0,5 × simetri + 0,5 × proporsi, dibatasi 60–98. **Level**: ≥90 S, 80–89 A, 70–79 B, <70 C.
-6. **Validasi**: tidak ada wajah, lebih dari 1 wajah, wajah menoleh (posisi hidung), kepala miring (garis mata), atau wajah terlalu kecil → pengguna diminta mengulang foto.
+0. **Pose & satuan** — landmark → koordinat 3D (`x·W, y·H, z·W`) → rotasi kepala diestimasi dengan menyelaraskan titik-titik kaku ke model kanonik MediaPipe (metode kuaternion Horn) → wajah **difrontalkan** (invers rotasi) → semua jarak dibagi **IOD** (jarak pusat iris 468↔473). Dari kamera diambil **15 frame dalam ±1 detik**; tiap metrik = **median** antar-frame, simpangan bakunya menjadi ketidakpastian. Bila σ(R1) > 0,04 → "Wajah bergerak".
+1. **Fitur** — R1 tinggi/lebar pipi (tanpa ×1,2), R2 dahi/pipi, R3 rahang/pipi, R4 dagu/rahang, R5 sudut rahang (°).
+2. **z-score** — `z = (R − μ) / σ` dengan μ dari wajah kanonik MediaPipe.
+3. **Bentuk wajah** — keanggotaan berbasis ciri (sigmoid pada z-score; mis. Lonjong = s(z1 − 1)), dinormalisasi jadi persen (sisa terbesar, total 100). **Keyakinan** dari selisih peringkat 1–2 (≥25 tinggi, 10–24 sedang, <10 rendah → label "Kombinasi A–B").
+4. **Simetri (metode cermin)** — bidang tengah wajah (least squares) dari 14 titik garis tengah; 18 pasang titik kiri dicerminkan lalu diukur jaraknya ke titik kanan (satuan IOD). `Simetri = 100·e^(−0,511·(A/A_med)²)` → wajah dengan asimetri median = 60, 100 hanya bila A ≈ 0.
+5. **Proporsi** — 6 rasio dari titik terdeteksi (tengah:bawah wajah, bibir atas:bawah+dagu, jarak antar mata:lebar mata, lebar hidung:jarak mata, lebar mulut:hidung, panjang:lebar), `s = 100·e^(−½((x−ideal)/σ)²)`, dirata-rata.
+6. **Skor Keseimbangan Proporsi** = 0,5·Simetri + 0,5·Proporsi (rentang penuh 0–100, ditampilkan "82 ± 3"). Level: **Sempurna** (≥95 dan simetri & proporsi ≥92), **S** ≥88, **A** ≥78, **B** ≥62, **C** ≥45, **D** <45. Skor ini mengukur geometri, **bukan** tingkat ketampanan.
+7. **Validasi** — tolak bila jumlah wajah ≠ 1, wajah < 18% lebar foto, yaw/pitch > 12°, roll > 10°. Sudut 6–12° tetap diproses dengan peringatan dan keyakinan diturunkan satu tingkat.
+8. **Kecocokan gaya rambut (absolut)** — `round(100 × (0,60·M_wajah + 0,25·M_rambut + 0,15·M_pref))`; gaya yang memang kurang cocok boleh tampil 40–55%.
 
-Semua konstanta (profil ideal, bobot, `SOFTMAX_K`, batas level, batas pose, kalibrasi) ada di bagian atas `src/lib/faceAnalysis.ts` dan mudah diubah.
+### Kalibrasi
+
+Nilai bertanda `TODO: kalibrasi` di `faceConfig.ts` (σ R1–R5, A_med, σ proporsi, ketidakpastian 1 foto, `ovalSpread`) masih sementara. Setelah terkumpul banyak hasil v2 nyata (disarankan ≥ 200 wajah berbeda):
+
+1. Panel admin → **Analisis** → **Export data kalibrasi** (CSV `raw_metrics` semua hasil v2).
+2. `npm run calibrate -- ./cukurai-kalibrasi-v2-YYYY-MM-DD.csv`
+3. Script mencetak usulan μ/σ, A_med, σ proporsi (RMS ke ideal), sebaran level vs target (≈5% S+, 20% A, 45% B, 25% C, 5% D) dan ambang level baru. Script **tidak** mengubah file; salin nilainya secara manual, jalankan `npm test`, lalu pertimbangkan menaikkan `ALGORITHM_VERSION`.
 
 ## Asumsi & keputusan
 
-- **Kalibrasi landmark**: diukur dari *canonical face model* MediaPipe ("wajah rata-rata"). Titik 10 berada di dahi atas, bukan garis rambut, sehingga tinggi wajah dikalikan **1,2** untuk memperkirakan garis rambut. Rasio dahi & rahang versi landmark juga lebih kecil dari angka antropometri, sehingga profil R2/R3 digeser (mis. Oval R2 0,82 bukan 0,90). Dengan kalibrasi ini wajah rata-rata terbaca ±54% Oval. Profil R1 tetap mengikuti spesifikasi (Oval 1,45, Bulat 1,15, dst.). Ditambahkan R4 (dagu/rahang) berbobot kecil.
+- **Rumus v1 → v2**: rumus lama (profil terdekat + softmax, tinggi ×1,2, skor dibatasi 60–98, kecocokan 86–98%) diganti v2 di atas. Hasil lama tetap tersimpan dan ditandai "versi lama (v1)" di halaman hasil.
+- **Koreksi indeks landmark v2** (diverifikasi pada mesh kanonik): sepertiga tengah wajah memakai glabella P9 (bukan P168); sudut mata untuk proporsi memakai 130/359 & 243/463 (ujung canthus, bukan 33/263 & 133/362 yang ada di garis kelopak); lebar hidung memakai alare 129/358 (titik cuping terluar). Tanpa koreksi ini wajah rata-rata mendapat skor proporsi sangat rendah.
+- **Pose** diestimasi dengan penyelarasan Procrustes ke model kanonik langsung di koordinat landmark (bisa diuji unit test). Matrix pose bawaan MediaPipe tetap diaktifkan dan dicatat di `raw_metrics.poseMediapipe` untuk verifikasi, karena memakai sistem koordinat kamera metrik yang berbeda.
+- **`ovalSpread = 0,85`** (spesifikasi 1,0): dengan 1,0 simulasi 20.000 wajah acak memberi Oval 57,6% (> target 55%).
 - **Kolom tambahan `profiles.email`** (disalin otomatis oleh trigger) agar admin bisa mencari pengguna berdasarkan email.
 - Field rambut (jenis, ketebalan, panjang, minimal satu gaya) dibuat **wajib** di onboarding karena dipakai untuk menyaring rekomendasi. No. WhatsApp opsional.
 - Pekerjaan "Lainnya" disimpan sebagai `Lainnya: <isian>`.
