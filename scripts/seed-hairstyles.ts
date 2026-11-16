@@ -7,11 +7,13 @@
  *
  * Butuh SUPABASE_SERVICE_ROLE_KEY di .env.local (JANGAN di-commit, JANGAN dipakai di frontend).
  * File yang sudah pernah diimpor (path sama) otomatis dilewati.
+ * Foto yang nama & gendernya sama dengan gaya placeholder akan MENGISI foto gaya itu
+ * (deskripsi, tag, jenis rambut tetap terpakai), bukan membuat gaya baru.
  */
 import { createClient } from '@supabase/supabase-js'
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { extname, join, resolve } from 'node:path'
-import { parseHairstyleFilename } from '../src/lib/filenameParser'
+import { findExistingHairstyle, parseHairstyleFilename, type ExistingHairstyleRef } from '../src/lib/filenameParser'
 import { loadEnv, requireEnv } from './env'
 
 loadEnv()
@@ -48,7 +50,18 @@ async function main() {
   const key = requireEnv('SUPABASE_SERVICE_ROLE_KEY')
   const supabase = createClient(url, key, { auth: { persistSession: false } })
 
+  type Existing = ExistingHairstyleRef & { description: string | null; style_tags: string[]; hair_types: string[] | null; maintenance: string | null }
+  const { data: existingData, error: exErr } = await supabase
+    .from('hairstyles')
+    .select('id, name, gender, image_path, description, style_tags, hair_types, maintenance')
+  if (exErr) {
+    console.error(`❌ Gagal membaca tabel hairstyles: ${exErr.message}`)
+    process.exit(1)
+  }
+  const existing = (existingData ?? []) as Existing[]
+
   let ok = 0
+  let filledCount = 0
   let skipped = 0
   let failed = 0
   for (const file of files.sort()) {
@@ -60,9 +73,7 @@ async function main() {
     }
     const storagePath = `seed/${file.toLowerCase().replace(/[^a-z0-9._-]+/g, '-')}`
     try {
-      const { data: existing, error: selErr } = await supabase.from('hairstyles').select('id').eq('image_path', storagePath).maybeSingle()
-      if (selErr) throw selErr
-      if (existing) {
+      if (existing.some((h) => h.image_path === storagePath)) {
         console.log(`↷  Sudah ada: ${file}`)
         skipped++
         continue
@@ -73,25 +84,41 @@ async function main() {
         .from('hairstyles')
         .upload(storagePath, buffer, { contentType: MIME[extname(file).toLowerCase()], upsert: true })
       if (upErr) throw upErr
-      const { error: insErr } = await supabase.from('hairstyles').insert({
-        name: p.name,
-        face_shapes: p.faceShapes,
-        gender: p.gender,
-        image_path: storagePath,
-        style_tags: [],
-        maintenance: 'sedang',
-        is_active: true,
-      })
-      if (insErr) throw insErr
-      console.log(`✅ ${file} → ${p.name} (${p.faceShapes.join(', ')}, ${p.gender})`)
-      ok++
+      const match = findExistingHairstyle(p.name, p.gender, existing)
+      if (match && !match.image_path) {
+        const { error: updErr } = await supabase
+          .from('hairstyles')
+          .update({ image_path: storagePath, face_shapes: p.faceShapes, is_active: true })
+          .eq('id', match.id)
+        if (updErr) throw updErr
+        match.image_path = storagePath
+        console.log(`🖼  ${file} → mengisi foto "${match.name}"`)
+        filledCount++
+      } else {
+        const row = {
+          name: match?.name ?? p.name,
+          description: match?.description ?? null,
+          face_shapes: p.faceShapes,
+          gender: p.gender,
+          image_path: storagePath,
+          style_tags: match?.style_tags ?? [],
+          hair_types: match?.hair_types ?? null,
+          maintenance: match?.maintenance ?? 'sedang',
+          is_active: true,
+        }
+        const { data: inserted, error: insErr } = await supabase.from('hairstyles').insert(row).select('id').single()
+        if (insErr) throw insErr
+        existing.push({ ...row, id: inserted.id } as Existing)
+        console.log(`✅ ${file} → gaya ${match ? 'foto tambahan' : 'baru'} "${row.name}" (${p.faceShapes.join(', ')}, ${p.gender})`)
+        ok++
+      }
     } catch (err) {
       console.error(`❌ ${file}: ${(err as Error).message}`)
       failed++
     }
   }
-  console.log(`\nSelesai: ${ok} diimpor, ${skipped} dilewati, ${failed} gagal.`)
-  if (ok > 0) console.log('Tip: hapus placeholder lewat tombol "Hapus placeholder" di /admin/hairstyles.')
+  console.log(`\nSelesai: ${filledCount} mengisi placeholder, ${ok} gaya baru, ${skipped} dilewati, ${failed} gagal.`)
+  if (ok + filledCount > 0) console.log('Tip: hapus placeholder lewat tombol "Hapus placeholder" di /admin/hairstyles.')
 }
 
 main().catch((e) => {

@@ -139,6 +139,10 @@ npm run seed                 # atau: npm run seed -- ./folder-lain
 
 File yang sudah pernah diimpor otomatis dilewati.
 
+### Daftar nama file untuk 38 gaya bawaan
+
+Lihat [`docs/DAFTAR_GALERI.md`](docs/DAFTAR_GALERI.md) — berisi nama file persis untuk setiap gaya. Foto yang nama & gendernya sama dengan gaya yang sudah ada akan **mengisi foto gaya tersebut** (deskripsi, tag, jenis rambut tetap terpakai), bukan membuat gaya baru. Di dialog import, tiap baris menampilkan *Mengisi foto "…"*, *Foto tambahan untuk "…"*, atau *Gaya baru*.
+
 ### Placeholder
 
 Selama galeri asli belum ada, 38 gaya placeholder (ilustrasi otomatis bertuliskan "contoh placeholder") dipakai agar alur aplikasi bisa dicoba. Setelah galeri asli diimpor, klik **Hapus placeholder** di `/admin/hairstyles`.

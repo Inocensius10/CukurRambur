@@ -2,9 +2,9 @@ import { AlertTriangle, CheckCircle2, FileUp, Loader2, Trash2, Upload, X, XCircl
 import { useEffect, useRef, useState } from 'react'
 import { useToast } from '../hooks/useToast'
 import { FACE_SHAPE_LABEL, FACE_SHAPES, GENDER_LABEL, STYLE_PREF_LABEL, STYLE_TAGS } from '../lib/constants'
-import { parseHairstyleFilename } from '../lib/filenameParser'
+import { findExistingHairstyle, parseHairstyleFilename } from '../lib/filenameParser'
 import { friendlyError, supabase } from '../lib/supabase'
-import type { FaceShape, HairstyleGender } from '../lib/types'
+import type { FaceShape, Hairstyle, HairstyleGender } from '../lib/types'
 import { removeHairstyleImage, uploadHairstyleImage } from './hairstyleUpload'
 
 interface Row {
@@ -30,6 +30,21 @@ export default function ImportFromFilenames({ onClose, onImported }: { onClose: 
   const inputRef = useRef<HTMLInputElement>(null)
   const rowsRef = useRef<Row[]>([])
   rowsRef.current = rows
+  // Gaya yang sudah ada → foto dengan nama sama mengisi gaya itu (deskripsi & tag tetap terpakai)
+  const [existing, setExisting] = useState<Hairstyle[]>([])
+  const existingRef = useRef<Hairstyle[]>([])
+  existingRef.current = existing
+
+  const loadExisting = async () => {
+    const { data } = await supabase.from('hairstyles').select('*').limit(5000)
+    setExisting((data ?? []) as Hairstyle[])
+    return (data ?? []) as Hairstyle[]
+  }
+  useEffect(() => {
+    void loadExisting()
+  }, [])
+
+  const matchFor = (r: Pick<Row, 'name' | 'gender'>) => (r.gender ? findExistingHairstyle(r.name, r.gender, existingRef.current) : null)
 
   // Bersihkan object URL saat ditutup
   useEffect(() => () => rowsRef.current.forEach((r) => URL.revokeObjectURL(r.preview)), [])
@@ -72,6 +87,10 @@ export default function ImportFromFilenames({ onClose, onImported }: { onClose: 
     const queue = rowsRef.current.filter((r) => r.status !== 'done' && isValid(r))
     if (queue.length === 0) return
     setSaving(true)
+    // Muat ulang daftar terbaru; tandai gaya yang fotonya sudah diisi selama proses ini
+    const fresh = await loadExisting()
+    existingRef.current = fresh
+    const filled = new Set<string>()
     let ok = 0
     let fail = 0
     const worker = async () => {
@@ -80,19 +99,41 @@ export default function ImportFromFilenames({ onClose, onImported }: { onClose: 
         update(r.key, { status: 'saving', error: undefined })
         let path: string | null = null
         try {
+          const match = findExistingHairstyle(
+            r.name,
+            r.gender,
+            existingRef.current.filter((h) => !filled.has(h.id)),
+          )
           path = await uploadHairstyleImage(r.file, r.name, r.gender)
-          const { error } = await supabase.from('hairstyles').insert({
-            name: r.name.trim(),
-            description: r.description.trim() || null,
-            face_shapes: r.faceShapes,
-            gender: r.gender,
-            style_tags: r.styleTags,
-            hair_types: null,
-            maintenance: 'sedang',
-            image_path: path,
-            is_active: true,
-          })
-          if (error) throw error
+          if (match && !match.image_path) {
+            // Isi foto gaya placeholder yang sudah ada
+            filled.add(match.id)
+            const { error } = await supabase
+              .from('hairstyles')
+              .update({
+                image_path: path,
+                face_shapes: r.faceShapes,
+                description: r.description.trim() || match.description,
+                style_tags: r.styleTags.length ? r.styleTags : match.style_tags,
+                is_active: true,
+              })
+              .eq('id', match.id)
+            if (error) throw error
+          } else {
+            // Gaya baru (atau foto tambahan untuk gaya yang sudah berfoto → salin metadatanya)
+            const { error } = await supabase.from('hairstyles').insert({
+              name: match?.name ?? r.name.trim(),
+              description: r.description.trim() || match?.description || null,
+              face_shapes: r.faceShapes,
+              gender: r.gender,
+              style_tags: r.styleTags.length ? r.styleTags : (match?.style_tags ?? []),
+              hair_types: match?.hair_types ?? null,
+              maintenance: match?.maintenance ?? 'sedang',
+              image_path: path,
+              is_active: true,
+            })
+            if (error) throw error
+          }
           update(r.key, { status: 'done' })
           ok++
         } catch (err) {
@@ -169,6 +210,16 @@ export default function ImportFromFilenames({ onClose, onImported }: { onClose: 
                         <p className="mt-1 truncate text-[11px] text-ink-400" title={r.file.name}>
                           {r.file.name}
                         </p>
+                        {r.status !== 'done' &&
+                          (() => {
+                            const m = matchFor(r)
+                            if (!m) return <p className="mt-0.5 text-[11px] text-sky-300">Gaya baru</p>
+                            return (
+                              <p className="mt-0.5 text-[11px] text-emerald-300">
+                                {m.image_path ? `Foto tambahan untuk "${m.name}"` : `Mengisi foto "${m.name}"`}
+                              </p>
+                            )
+                          })()}
                       </td>
                       <td className="min-w-[220px]">
                         <div className="flex flex-wrap gap-1">

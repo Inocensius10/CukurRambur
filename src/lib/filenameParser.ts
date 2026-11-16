@@ -112,3 +112,26 @@ export function parseHairstyleFilename(fileName: string): ParsedFilename {
     warnings,
   }
 }
+
+/** Data minimal gaya yang sudah ada di database, untuk dicocokkan dengan nama file. */
+export interface ExistingHairstyleRef {
+  id: string
+  name: string
+  gender: HairstyleGender
+  image_path: string | null
+}
+
+/** Kunci pencocokan: nama di-slugify (abaikan huruf besar, tanda baca, kurung) + gender. */
+export function hairstyleMatchKey(name: string, gender: string): string {
+  return `${slugify(name)}|${gender}`
+}
+
+/**
+ * Cari gaya yang sudah ada dengan nama & gender sama.
+ * Prioritas: gaya yang belum punya foto (placeholder) agar fotonya terisi.
+ */
+export function findExistingHairstyle<T extends ExistingHairstyleRef>(name: string, gender: string, existing: T[]): T | null {
+  const key = hairstyleMatchKey(name, gender)
+  const matches = existing.filter((h) => hairstyleMatchKey(h.name, h.gender) === key)
+  return matches.find((h) => !h.image_path) ?? matches[0] ?? null
+}

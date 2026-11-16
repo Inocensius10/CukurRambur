@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { parseHairstyleFilename, slugToTitle } from './filenameParser'
+import { findExistingHairstyle, parseHairstyleFilename, slugToTitle } from './filenameParser'
 
 describe('parseHairstyleFilename', () => {
   it('membaca pola standar', () => {
@@ -25,5 +25,27 @@ describe('slugToTitle', () => {
   it('mengubah slug menjadi judul', () => {
     expect(slugToTitle('textured-crop')).toBe('Textured Crop')
     expect(slugToTitle('two_block--korea')).toBe('Two Block Korea')
+  })
+})
+
+describe('findExistingHairstyle', () => {
+  const existing = [
+    { id: '1', name: 'Lob (Long Bob)', gender: 'female' as const, image_path: null },
+    { id: '2', name: 'Side-Swept Bangs', gender: 'female' as const, image_path: 'female/a.jpg' },
+    { id: '3', name: 'Textured Crop', gender: 'male' as const, image_path: 'male/a.jpg' },
+    { id: '4', name: 'Textured Crop', gender: 'male' as const, image_path: null },
+  ]
+  it('cocok walau beda tanda baca/kurung', () => {
+    const p = parseHairstyleFilename('oval-bulat_female_03_lob-long-bob.jpg')
+    expect(findExistingHairstyle(p.name, p.gender!, existing)?.id).toBe('1')
+    const q = parseHairstyleFilename('bulat_female_08_side-swept-bangs.jpg')
+    expect(findExistingHairstyle(q.name, q.gender!, existing)?.id).toBe('2')
+  })
+  it('memprioritaskan gaya yang belum punya foto', () => {
+    expect(findExistingHairstyle('Textured Crop', 'male', existing)?.id).toBe('4')
+  })
+  it('gender harus sama, dan null bila tidak ada', () => {
+    expect(findExistingHairstyle('Textured Crop', 'female', existing)).toBeNull()
+    expect(findExistingHairstyle('Gaya Baru', 'male', existing)).toBeNull()
   })
 })
