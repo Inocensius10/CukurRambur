@@ -10,7 +10,8 @@ import type { FaceShape } from './types'
 // v2   : rumus jujur awal — TANPA koreksi perspektif (selfie dekat → hampir semua Lonjong).
 // v2.1 : + koreksi perspektif (asumsi lensa 26 mm) — terlalu kuat di perangkat nyata (condong Diamond).
 // v2.2 : perspektif diperkirakan dari wajah sendiri, simetri 2D, 15 frame digabung jadi satu wajah median.
-export const ALGORITHM_VERSION = 'v2.2' as const
+// v2.3 : μ/σ, A_med (per sumber) & ideal proporsi dikalibrasi dari 8 scan nyata (16-11-2026).
+export const ALGORITHM_VERSION = 'v2.3' as const
 /** Hasil dengan versi ini memakai format raw_metrics v2 (untuk tampilan & ekspor). */
 export const isV2Family = (v: string | null | undefined): boolean => typeof v === 'string' && v.startsWith('v2')
 export type AlgorithmVersion = typeof ALGORITHM_VERSION
@@ -86,7 +87,8 @@ export interface FaceConfig {
     ovalSpread: number
   }
   confidence: { highGap: number; mediumGap: number }
-  symmetry: { aMedian: number; k: number }
+  /** A_med per sumber: foto tunggal lebih bergoyang daripada 15 frame kamera yang digabung. */
+  symmetry: { aMedian: { camera: number; upload: number }; k: number }
   proportions: Record<ProportionKey, { ideal: number | 'muR1'; sigma: number | 'sigmaR1'; label: string }>
   balance: { symmetryWeight: number; proportionWeight: number }
   levels: {
@@ -208,14 +210,18 @@ export const FACE_CONFIG: FaceConfig = {
     maxKappa: 1 / 12,
   },
 
-  // μ dihitung dari wajah kanonik MediaPipe (src/lib/canonicalFace.json) memakai pipeline v2.
-  // σ adalah nilai awal dari spesifikasi.
+  // KALIBRASI v2.3 — dari 8 scan nyata (export admin 16-11-2026, 3 kamera + 5 upload).
+  // Temuan: (1) wajah rata-rata nyata lebih pendek dari model kanonik MediaPipe (R1 1,078 vs 1,153;
+  // kedelapan scan < 1,14) → dulu tidak ada yang terbaca Lonjong. (2) MediaPipe meredam perbedaan
+  // antar-wajah: σ nyata 2–3,5× lebih kecil dari σ spesifikasi → dulu semua jatuh ke Oval.
+  // σ = simpangan baku data × 1,1 (faktor aman sampel kecil). TODO: kalibrasi ulang saat data ≥ 200.
+  // (μ kanonik lama: R1 1,1525 · R2 0,8193 · R3 0,7751 · R4 0,2177 · R5 132,19.)
   population: {
-    R1: { mu: 1.1525, sigma: 0.07 }, // TODO: kalibrasi
-    R2: { mu: 0.8193, sigma: 0.04 }, // TODO: kalibrasi
-    R3: { mu: 0.7751, sigma: 0.045 }, // TODO: kalibrasi
-    R4: { mu: 0.2177, sigma: 0.03 }, // TODO: kalibrasi
-    R5: { mu: 132.19, sigma: 6 }, // sudut rahang (derajat) — TODO: kalibrasi
+    R1: { mu: 1.078, sigma: 0.0365 }, // TODO: kalibrasi
+    R2: { mu: 0.799, sigma: 0.0241 }, // TODO: kalibrasi
+    R3: { mu: 0.767, sigma: 0.0208 }, // TODO: kalibrasi
+    R4: { mu: 0.2165, sigma: 0.0094 }, // TODO: kalibrasi
+    R5: { mu: 129.71, sigma: 3.06 }, // sudut rahang (derajat) — TODO: kalibrasi
   },
 
   shapeRules: {
@@ -236,17 +242,20 @@ export const FACE_CONFIG: FaceConfig = {
   confidence: { highGap: 25, mediumGap: 10 },
 
   // Simetri = 100 · e^(−k·(A/A_med)²); k = ln(100/60) → wajah dengan A median mendapat 60.
-  // aMedian 0,025 (spesifikasi) terlalu kecil untuk landmark MediaPipe pada foto nyata: goyangan
-  // titik saja sudah ±0,02–0,03 IOD, sehingga hampir semua orang mendapat simetri < 20.
-  // 0,04 dengan simetri 2D + wajah median multi-frame. TODO: kalibrasi (npm run calibrate).
-  symmetry: { aMedian: 0.04, k: Math.log(100 / 60) },
+  // Data nyata: median A kamera 0,0125 (15 frame digabung), upload 0,021 (foto tunggal lebih
+  // bergoyang). Dengan satu A_med, foto upload selalu dihukum. TODO: kalibrasi.
+  symmetry: { aMedian: { camera: 0.0125, upload: 0.021 }, k: Math.log(100 / 60) },
 
+  // P1 & P2 memakai titik anatomis yang sudah diverifikasi dan data nyata dekat ideal → ideal kanon.
+  // P3–P5: pada foto nyata titik MediaPipe terbukti bias (rata-rata P4 1,42 vs kanon 1,0; P5 1,16 vs
+  // 1,5; P3 0,90 vs 1,0). Kanon estetika ketiga rasio ini ≈ rata-rata populasi, jadi idealnya
+  // dinyatakan dalam "ruang landmark" = rata-rata data. σ ≈ RMS ke ideal × 1,1. TODO: kalibrasi.
   proportions: {
-    P1: { ideal: 1.0, sigma: 0.1, label: 'Wajah tengah : bawah' }, // σ: TODO: kalibrasi
-    P2: { ideal: 0.5, sigma: 0.08, label: 'Bibir atas : bibir bawah + dagu' }, // σ: TODO: kalibrasi
-    P3: { ideal: 1.0, sigma: 0.12, label: 'Jarak antar mata : lebar mata' }, // σ: TODO: kalibrasi
-    P4: { ideal: 1.0, sigma: 0.12, label: 'Lebar hidung : jarak antar mata' }, // σ: TODO: kalibrasi
-    P5: { ideal: 1.5, sigma: 0.15, label: 'Lebar mulut : lebar hidung' }, // σ: TODO: kalibrasi
+    P1: { ideal: 1.0, sigma: 0.12, label: 'Wajah tengah : bawah' },
+    P2: { ideal: 0.5, sigma: 0.075, label: 'Bibir atas : bibir bawah + dagu' },
+    P3: { ideal: 0.9, sigma: 0.07, label: 'Jarak antar mata : lebar mata' },
+    P4: { ideal: 1.42, sigma: 0.075, label: 'Lebar hidung : jarak antar mata' },
+    P5: { ideal: 1.16, sigma: 0.16, label: 'Lebar mulut : lebar hidung' },
     P6: { ideal: 'muR1', sigma: 'sigmaR1', label: 'Panjang : lebar wajah' },
   },
 

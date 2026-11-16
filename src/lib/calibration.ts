@@ -17,6 +17,7 @@ export const CALIBRATION_COLUMNS = [
   'A_symmetry',
   'P1', 'P2', 'P3', 'P4', 'P5', 'P6',
   'yaw', 'pitch', 'roll',
+  'distance_cm',
   'frame_std_R1',
   'frame_std_balance',
   'face_shape',
@@ -57,6 +58,7 @@ export function toCalibrationRow(r: CalibrationSourceRow): Record<string, unknow
     P1: m.proportions.P1, P2: m.proportions.P2, P3: m.proportions.P3,
     P4: m.proportions.P4, P5: m.proportions.P5, P6: m.proportions.P6,
     yaw: m.pose.yaw, pitch: m.pose.pitch, roll: m.pose.roll,
+    distance_cm: m.perspective?.distanceCm ?? '',
     frame_std_R1: m.frameStd.R1,
     frame_std_balance: m.frameStd.balance,
     face_shape: r.face_shape,
@@ -112,5 +114,6 @@ export function csvRowToCore(r: Record<string, string>): CoreMetrics | null {
     ratios: { R1: num('R1'), R2: num('R2'), R3: num('R3'), R4: num('R4'), R5: num('R5') },
     aSymmetry: num('A_symmetry'),
     proportions,
+    source: r.source === 'camera' ? 'camera' : 'upload',
   }
 }

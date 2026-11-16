@@ -84,6 +84,8 @@ export interface CoreMetrics {
   ratios: Ratios
   aSymmetry: number
   proportions: ProportionValues
+  /** Menentukan A_med simetri (foto tunggal lebih bergoyang). Default 'upload'. */
+  source?: 'camera' | 'upload'
 }
 
 export interface ScoredMetrics {
@@ -710,8 +712,8 @@ export function shapeLabel(ranked: FaceShape[], confidence: Confidence): string 
 // Langkah 4–6 — skor
 // ---------------------------------------------------------------------------
 
-export function symmetryScore(aSymmetry: number, cfg: FaceConfig = FACE_CONFIG): number {
-  const x = aSymmetry / cfg.symmetry.aMedian
+export function symmetryScore(aSymmetry: number, cfg: FaceConfig = FACE_CONFIG, source: 'camera' | 'upload' = 'upload'): number {
+  const x = aSymmetry / cfg.symmetry.aMedian[source]
   return 100 * Math.exp(-cfg.symmetry.k * x * x)
 }
 
@@ -742,7 +744,7 @@ export function scoreMetrics(m: CoreMetrics, cfg: FaceConfig = FACE_CONFIG): Sco
   const zScores = toZScores(m.ratios, cfg)
   const percentages = normalizeToPercent(shapeMemberships(zScores, cfg))
   const ranked = rankShapes(percentages)
-  const symmetry = symmetryScore(m.aSymmetry, cfg)
+  const symmetry = symmetryScore(m.aSymmetry, cfg, m.source ?? 'upload')
   const proportionDetails = proportionScores(m.proportions, cfg)
   const details = Object.values(proportionDetails)
   const proportion = details.reduce((s, d) => s + d.score, 0) / details.length
@@ -815,9 +817,15 @@ export function analyzeFrames(frames: FrameInput[], source: 'camera' | 'upload',
 
   // Semua ukuran dihitung dari SATU wajah median (bukan median dari ukuran tiap frame)
   const merged = metricsFromPoints(prepared.length > 1 ? medianFace(prepared.map((p) => p.points), cfg) : prepared[0].points, cfg)
-  const core: CoreMetrics = { ratios: merged.ratios, aSymmetry: merged.aSymmetry, proportions: merged.proportions }
+  // Satu frame (upload) → A_med upload; beberapa frame digabung (kamera) → A_med kamera
+  const core: CoreMetrics = {
+    ratios: merged.ratios,
+    aSymmetry: merged.aSymmetry,
+    proportions: merged.proportions,
+    source: prepared.length > 1 ? 'camera' : 'upload',
+  }
   const scored = scoreMetrics(core, cfg)
-  const balanceStd = stdDev(valid.map((v) => scoreMetrics(v, cfg).balanceScore))
+  const balanceStd = stdDev(valid.map((v) => scoreMetrics({ ...v, source: 'upload' }, cfg).balanceScore))
   const uncertainty = valid.length >= 2 ? Math.max(1, Math.round(balanceStd)) : cfg.singleFrameUncertainty.balance
 
   const pose = medianRecord(valid.map((v) => v.pose)) as Pose

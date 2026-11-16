@@ -51,9 +51,16 @@ for (const k of ['R1', 'R2', 'R3', 'R4', 'R5'] as RatioKey[]) {
 // ---------------------------------------------------------------------------
 // 2. A_med
 // ---------------------------------------------------------------------------
-const aMedian = Number(f(median(cores.map((c) => c.aSymmetry)), 5))
-console.log('\n── 2. Simetri ────────────────────────────────────────────')
-console.log(`   A_med sekarang ${FACE_CONFIG.symmetry.aMedian}  →  usulan ${aMedian}`)
+// A_med per sumber: foto tunggal (upload) lebih bergoyang daripada 15 frame kamera yang digabung
+const medFor = (src: 'camera' | 'upload') => {
+  const v = cores.filter((c) => (c.source ?? 'upload') === src).map((c) => c.aSymmetry)
+  return v.length ? Number(f(median(v), 5)) : FACE_CONFIG.symmetry.aMedian[src]
+}
+const aMedian = { camera: medFor('camera'), upload: medFor('upload') }
+const nSrc = (src: string) => cores.filter((c) => (c.source ?? 'upload') === src).length
+console.log('\n── 2. Simetri (A_med per sumber) ─────────────────────────')
+console.log(`   kamera (${nSrc('camera')} data): ${FACE_CONFIG.symmetry.aMedian.camera}  →  usulan ${aMedian.camera}`)
+console.log(`   upload (${nSrc('upload')} data): ${FACE_CONFIG.symmetry.aMedian.upload}  →  usulan ${aMedian.upload}`)
 
 // ---------------------------------------------------------------------------
 // 3. σ rasio proporsi
@@ -76,7 +83,7 @@ for (const k of ['P1', 'P2', 'P3', 'P4', 'P5'] as ProportionKey[]) {
     `   ${k}    ${String(ideal).padEnd(6)}   ${f(mean(v)).padStart(9)}        ${f(stdDev(v)).padStart(9)}       ${String(spec.sigma).padStart(6)}       ${f(rms)}`,
   )
 }
-console.log('   (P6 memakai μ/σ R1.) Ideal adalah kanon estetika — tidak diubah otomatis.')
+console.log('   (P6 memakai μ/σ R1.) Ideal tidak diubah otomatis; untuk P3–P5 (titik MediaPipe bias)\n   ideal = rata-rata data — perbarui manual bila rata-rata bergeser jauh.')
 
 // ---------------------------------------------------------------------------
 // 4. Sebaran level & ambang
@@ -129,7 +136,22 @@ console.log('\n── 5. Usulan untuk src/lib/faceConfig.ts (salin manual bila s
 console.log('  population: {')
 for (const k of ['R1', 'R2', 'R3', 'R4', 'R5'] as RatioKey[]) console.log(`    ${k}: { mu: ${population[k].mu}, sigma: ${population[k].sigma} },`)
 console.log('  },')
-console.log(`  symmetry: { aMedian: ${aMedian}, k: Math.log(100 / 60) },`)
+console.log(`  symmetry: { aMedian: { camera: ${aMedian.camera}, upload: ${aMedian.upload} }, k: Math.log(100 / 60) },`)
 for (const k of ['P1', 'P2', 'P3', 'P4', 'P5'] as ProportionKey[]) console.log(`  // proportions.${k}.sigma: ${proportions[k].sigma}`)
 if (off) console.log(`  levels: { ...FACE_CONFIG.levels, S: ${thresholds.S}, A: ${thresholds.A}, B: ${thresholds.B}, C: ${thresholds.C} },`)
+// ---------------------------------------------------------------------------
+// 6. Hasil per scan dengan config SAAT INI (untuk dicocokkan dengan wajah sebenarnya)
+// ---------------------------------------------------------------------------
+console.log('\n── 6. Hasil per scan dengan faceConfig.ts saat ini ──────')
+const wib = (iso: string) => {
+  const d = new Date(iso)
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString('id-ID', { timeZone: 'Asia/Jakarta', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+}
+rows.forEach((r) => {
+  const c = csvRowToCore(r)
+  if (!c) return
+  const sc = scoreMetrics(c, FACE_CONFIG)
+  const top = sc.ranked.slice(0, 2).map((k) => `${k} ${sc.percentages[k]}%`).join(', ')
+  console.log(`   ${wib(r.created_at).padEnd(14)} ${(r.source ?? '').padEnd(6)} ${top.padEnd(26)} simetri ${String(Math.round(sc.symmetry)).padStart(3)} · proporsi ${String(Math.round(sc.proportion)).padStart(3)} · skor ${String(Math.round(sc.balanceScore)).padStart(3)} ${sc.level}`)
+})
 console.log('\nSetelah mengubah faceConfig.ts: jalankan `npm test`, lalu pertimbangkan menaikkan ALGORITHM_VERSION.\n')

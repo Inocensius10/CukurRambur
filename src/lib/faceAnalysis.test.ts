@@ -17,8 +17,33 @@ import {
   type FrameInput,
   type Point,
 } from './faceAnalysis'
-import { ALGORITHM_VERSION, FACE_CONFIG, type LevelV2, type ProportionKey } from './faceConfig'
+import { ALGORITHM_VERSION, FACE_CONFIG, type FaceConfig, type LevelV2, type ProportionKey } from './faceConfig'
 import type { FaceShape } from './types'
+
+// ---------------------------------------------------------------------------
+// Config acuan untuk menguji LOGIKA rumus. Wajah sintetis dibuat dari model kanonik MediaPipe,
+// jadi μ = ukuran wajah kanonik dan σ/ideal = nilai spesifikasi. Config PRODUKSI (faceConfig.ts)
+// dikalibrasi dari scan nyata — di sana model kanonik justru tergolong wajah panjang.
+// ---------------------------------------------------------------------------
+const TEST_CFG: FaceConfig = {
+  ...FACE_CONFIG,
+  population: {
+    R1: { mu: 1.1525, sigma: 0.07 },
+    R2: { mu: 0.8193, sigma: 0.04 },
+    R3: { mu: 0.7751, sigma: 0.045 },
+    R4: { mu: 0.2177, sigma: 0.03 },
+    R5: { mu: 132.19, sigma: 6 },
+  },
+  symmetry: { ...FACE_CONFIG.symmetry, aMedian: { camera: 0.04, upload: 0.04 } },
+  proportions: {
+    P1: { ideal: 1.0, sigma: 0.1, label: 'P1' },
+    P2: { ideal: 0.5, sigma: 0.08, label: 'P2' },
+    P3: { ideal: 1.0, sigma: 0.12, label: 'P3' },
+    P4: { ideal: 1.0, sigma: 0.12, label: 'P4' },
+    P5: { ideal: 1.5, sigma: 0.15, label: 'P5' },
+    P6: { ideal: 'muR1', sigma: 'sigmaR1', label: 'P6' },
+  },
+}
 
 // ---------------------------------------------------------------------------
 // Helper wajah sintetis (dibuat dari landmark kanonik MediaPipe, 1000×1000 px)
@@ -58,7 +83,7 @@ const make = (...fs: Transform[]) => BASE.map((p) => fs.reduce((q, f) => f(q), p
 /** Wajah sintetis dibuat tanpa perspektif → koreksi perspektif dimatikan (kamera ortografis). */
 const ORTHO = { perspective: false }
 const frame = (pts: Point[]): FrameInput => ({ faces: [pts], width: 1000, height: 1000, ...ORTHO })
-const analyze = (pts: Point[]) => analyzeFrames([frame(pts)], 'upload')
+const analyze = (pts: Point[]) => analyzeFrames([frame(pts)], 'upload', TEST_CFG)
 const sum = (o: Record<string, number>) => Object.values(o).reduce((a, b) => a + b, 0)
 
 /** PRNG deterministik (mulberry32) + Box–Muller → hasil test selalu sama. */
@@ -127,7 +152,7 @@ describe('3. asimetri buatan', () => {
   // Spesifikasi: geser 3% IOD dengan A_med 0,025 (= 1,2 × A_med). A_med kini 0,04, jadi pergeseran
   // dinyatakan relatif: 1,25 × A_med → harus jelas terdeteksi (simetri < 60).
   it('geser sisi kiri 1,25 × A_med ke luar → simetri < 60 (median tidak lagi menyembunyikan asimetri)', () => {
-    const shift = 1.25 * FACE_CONFIG.symmetry.aMedian * IOD
+    const shift = 1.25 * TEST_CFG.symmetry.aMedian.upload * IOD
     const shifted = BASE.map((p) => (p.x < 0.5 - 1e-6 ? { ...p, x: p.x - shift } : p))
     const r = analyze(shifted)
     console.log(`[asimetri] simetri=${r.symmetry}`)
@@ -142,8 +167,8 @@ describe('3. asimetri buatan', () => {
 
 describe('4. pose', () => {
   it('yaw 10° lalu difrontalkan → rasio berbeda < 2% dan yaw terdeteksi ≈ 10°', () => {
-    const straight = measureFace(BASE, 1000, 1000, ORTHO)
-    const turned = measureFace(make(rotate(10)), 1000, 1000, ORTHO)
+    const straight = measureFace(BASE, 1000, 1000, ORTHO, TEST_CFG)
+    const turned = measureFace(make(rotate(10)), 1000, 1000, ORTHO, TEST_CFG)
     expect(Math.abs(Math.abs(turned.pose.yaw) - 10)).toBeLessThan(0.5)
     for (const k of ['R1', 'R2', 'R3', 'R4', 'R5'] as const) {
       expect(Math.abs(turned.ratios[k] / straight.ratios[k] - 1)).toBeLessThan(0.02)
@@ -151,8 +176,8 @@ describe('4. pose', () => {
   })
 
   it('pitch & roll terdeteksi dengan benar', () => {
-    expect(Math.abs(measureFace(make(rotate(0, 8)), 1000, 1000, ORTHO).pose.pitch)).toBeCloseTo(8, 0)
-    expect(Math.abs(measureFace(make(rotate(0, 0, 7)), 1000, 1000, ORTHO).pose.roll)).toBeCloseTo(7, 0)
+    expect(Math.abs(measureFace(make(rotate(0, 8)), 1000, 1000, ORTHO, TEST_CFG).pose.pitch)).toBeCloseTo(8, 0)
+    expect(Math.abs(measureFace(make(rotate(0, 0, 7)), 1000, 1000, ORTHO, TEST_CFG).pose.roll)).toBeCloseTo(7, 0)
   })
 
   it('menolak yaw > 12°, pitch > 12°, roll > 10°', () => {
@@ -188,7 +213,7 @@ describe('multi-frame (kamera)', () => {
   }
 
   it('15 frame stabil → median, ketidakpastian ≥ 1, jumlah frame dicatat', () => {
-    const r = analyzeFrames(Array.from({ length: 15 }, (_, i) => frame(jitter(i + 1))), 'camera')
+    const r = analyzeFrames(Array.from({ length: 15 }, (_, i) => frame(jitter(i + 1))), 'camera', TEST_CFG)
     expect(r.uncertainty).toBeGreaterThanOrEqual(1)
     expect(r.rawMetrics.frameCount).toBe(15)
     expect(r.rawMetrics.validFrames).toBe(15)
@@ -224,13 +249,13 @@ function selfie(pts: Point[], distanceCm: number, focalPx = 800, zScale = 1): Po
     return { x: (500 + (focalPx * X) / depth) / 1000, y: (500 - (focalPx * Y) / depth) / 1000, z: ((-Z * focalPx) / distanceCm / 1000) * zScale }
   })
 }
-const shoot = (pts: Point[], d: number, f?: number, zs?: number) => analyzeFrames([{ faces: [selfie(pts, d, f, zs)], width: 1000, height: 1000 }], 'upload')
+const shoot = (pts: Point[], d: number, f?: number, zs?: number) => analyzeFrames([{ faces: [selfie(pts, d, f, zs)], width: 1000, height: 1000 }], 'upload', TEST_CFG)
 
 describe('4b. koreksi perspektif selfie (diperkirakan dari wajah sendiri)', () => {
-  const canonicalR1 = measureFace(BASE, 1000, 1000, ORTHO).ratios.R1
+  const canonicalR1 = measureFace(BASE, 1000, 1000, ORTHO, TEST_CFG).ratios.R1
 
   it('tanpa koreksi, selfie 30 cm membuat wajah rata-rata terbaca Lonjong (bug v2)', () => {
-    const r = analyzeFrames([{ faces: [selfie(BASE, 30)], width: 1000, height: 1000, ...ORTHO }], 'upload')
+    const r = analyzeFrames([{ faces: [selfie(BASE, 30)], width: 1000, height: 1000, ...ORTHO }], 'upload', TEST_CFG)
     console.log(`[perspektif] tanpa koreksi: R1=${r.ratios.R1}, ${r.shape.label} ${r.shape.percentages[r.shape.primary]}%`)
     expect(r.ratios.R1).toBeGreaterThan(1.3)
     expect(r.shape.primary).toBe('oblong')
@@ -305,7 +330,7 @@ describe('5. sebaran populasi sintetis (5.000 wajah, seed tetap)', () => {
         proportions[k] = k === 'P6' ? ratios.R1 : ideal + g.normal() * sigma
       }
       // Asimetri populasi: log-normal di sekitar median A
-      const aSymmetry = FACE_CONFIG.symmetry.aMedian * Math.exp(g.normal() * 0.35)
+      const aSymmetry = FACE_CONFIG.symmetry.aMedian.upload * Math.exp(g.normal() * 0.35)
       const core: CoreMetrics = { ratios, aSymmetry, proportions }
       const s = scoreMetrics(core)
       shapes[s.ranked[0]] = (shapes[s.ranked[0]] ?? 0) + 1
@@ -320,6 +345,43 @@ describe('5. sebaran populasi sintetis (5.000 wajah, seed tetap)', () => {
     }
     const topLevel = Object.entries(levels).sort((a, b) => b[1] - a[1])[0][0]
     expect(topLevel).toBe('B')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 8. Config produksi pada data nyata (8 scan, export admin 16-11-2026)
+// ---------------------------------------------------------------------------
+
+describe('8. config produksi pada scan nyata', () => {
+  // R1..R5, A, P1..P5, sumber — salinan dari cukurai-kalibrasi-v2.2-2026-11-16.csv
+  const REAL: Array<[number, number, number, number, number, number, number, number, number, number, number, 'camera' | 'upload']> = [
+    [1.0921, 0.7945, 0.7331, 0.2083, 133.2815, 0.00978, 0.9555, 0.4448, 0.9192, 1.3008, 1.2076, 'upload'],
+    [1.0308, 0.8076, 0.75, 0.2144, 131.0517, 0.01249, 0.9665, 0.6006, 0.9748, 1.4428, 1.0312, 'camera'],
+    [1.0853, 0.8057, 0.7703, 0.2088, 126.2176, 0.02114, 0.9049, 0.5637, 0.8146, 1.3827, 1.3176, 'upload'],
+    [1.1381, 0.7566, 0.7811, 0.2171, 129.6752, 0.01384, 0.7983, 0.393, 0.881, 1.4616, 1.3893, 'upload'],
+    [1.0661, 0.8242, 0.7824, 0.235, 133.2941, 0.03784, 0.8757, 0.4863, 0.8635, 1.4759, 1.0558, 'upload'],
+    [1.097, 0.7927, 0.791, 0.2147, 126.6663, 0.02884, 0.8131, 0.4637, 0.8305, 1.5079, 1.2392, 'upload'],
+    [1.0695, 0.824, 0.7606, 0.2205, 130.0236, 0.01895, 0.9948, 0.5857, 0.9872, 1.3676, 1.0208, 'camera'],
+    [1.0457, 0.7878, 0.7658, 0.2134, 127.4496, 0.01041, 0.8765, 0.4986, 0.9458, 1.3826, 1.0465, 'camera'],
+  ]
+  const scored = REAL.map(([R1, R2, R3, R4, R5, A, P1, P2, P3, P4, P5, source]) =>
+    scoreMetrics({ ratios: { R1, R2, R3, R4, R5 }, aSymmetry: A, proportions: { P1, P2, P3, P4, P5, P6: R1 }, source }),
+  )
+
+  it('wajah terpanjang (foto lonjong) terbaca Lonjong, bukan Oval–Diamond', () => {
+    const longest = scored[3]
+    expect(longest.ranked[0]).toBe('oblong')
+  })
+
+  it('skor tidak lagi sangat rendah: semua ≥ 45 dan mayoritas B ke atas', () => {
+    const scores = scored.map((s) => Math.round(s.balanceScore))
+    console.log('[data nyata] skor:', scores.join(', '), '| level:', scored.map((s) => s.level).join(', '))
+    scores.forEach((v) => expect(v).toBeGreaterThanOrEqual(45))
+    expect(scored.filter((s) => ['Sempurna', 'S', 'A', 'B'].includes(s.level)).length).toBeGreaterThanOrEqual(4)
+  })
+
+  it('bentuk kedua bervariasi (tidak semua condong ke satu bentuk)', () => {
+    expect(new Set(scored.map((s) => s.ranked[1])).size).toBeGreaterThanOrEqual(3)
   })
 })
 
