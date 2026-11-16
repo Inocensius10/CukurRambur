@@ -19,10 +19,9 @@ const STEPS = [
   'Menentukan bentuk wajah…',
   'Men-generate referensi potongan rambut…',
 ]
-/** Satu frame kamera + focal length-nya (px) untuk koreksi perspektif. */
+/** Satu frame kamera (dipotong 4:5, maks 720 px). */
 export interface CameraFrame {
   canvas: HTMLCanvasElement
-  focalPx: number
 }
 
 const MIN_DURATION = 4800 // ms — total animasi ±4–5 detik
@@ -76,7 +75,7 @@ export default function AnalyzingScreen({
         const inputs: FrameInput[] = []
         if (source === 'camera') {
           for (const f of frames) {
-            const input = await detectFrame(f.canvas, f.focalPx)
+            const input = await detectFrame(f.canvas)
             inputs.push(input)
             if (input.faces.length === 1) setLandmarks((prev) => prev ?? input.faces[0])
           }

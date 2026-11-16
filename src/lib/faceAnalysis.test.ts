@@ -4,7 +4,9 @@ import {
   FaceAnalysisError,
   POSE_WARNING,
   analyzeFrames,
-  defaultFocalPx,
+  estimatePerspective,
+  estimatePose,
+  toMetric,
   levelFor,
   measureFace,
   normalizeToPercent,
@@ -53,8 +55,8 @@ const rotate = (yawDeg: number, pitchDeg = 0, rollDeg = 0): Transform => {
   }
 }
 const make = (...fs: Transform[]) => BASE.map((p) => fs.reduce((q, f) => f(q), p))
-/** Wajah sintetis dibuat tanpa perspektif → focalPx: Infinity (kamera ortografis). */
-const ORTHO = { focalPx: Infinity }
+/** Wajah sintetis dibuat tanpa perspektif → koreksi perspektif dimatikan (kamera ortografis). */
+const ORTHO = { perspective: false }
 const frame = (pts: Point[]): FrameInput => ({ faces: [pts], width: 1000, height: 1000, ...ORTHO })
 const analyze = (pts: Point[]) => analyzeFrames([frame(pts)], 'upload')
 const sum = (o: Record<string, number>) => Object.values(o).reduce((a, b) => a + b, 0)
@@ -122,8 +124,11 @@ describe('2. wajah sintetis → bentuk yang benar', () => {
 // ---------------------------------------------------------------------------
 
 describe('3. asimetri buatan', () => {
-  it('geser sisi kiri 3% IOD ke luar → simetri < 60 (median tidak lagi menyembunyikan asimetri)', () => {
-    const shifted = BASE.map((p) => (p.x < 0.5 - 1e-6 ? { ...p, x: p.x - 0.03 * IOD } : p))
+  // Spesifikasi: geser 3% IOD dengan A_med 0,025 (= 1,2 × A_med). A_med kini 0,04, jadi pergeseran
+  // dinyatakan relatif: 1,25 × A_med → harus jelas terdeteksi (simetri < 60).
+  it('geser sisi kiri 1,25 × A_med ke luar → simetri < 60 (median tidak lagi menyembunyikan asimetri)', () => {
+    const shift = 1.25 * FACE_CONFIG.symmetry.aMedian * IOD
+    const shifted = BASE.map((p) => (p.x < 0.5 - 1e-6 ? { ...p, x: p.x - shift } : p))
     const r = analyze(shifted)
     console.log(`[asimetri] simetri=${r.symmetry}`)
     expect(r.symmetry).toBeLessThan(60)
@@ -207,43 +212,62 @@ describe('multi-frame (kamera)', () => {
 // ---------------------------------------------------------------------------
 
 /**
- * Proyeksikan wajah kanonik (dalam cm) dengan kamera perspektif sungguhan pada jarak D,
- * lengkap dengan z relatif ala MediaPipe (skala ≈ x pada bidang wajah).
+ * Foto wajah (titik 0..1) dengan kamera perspektif sungguhan: jarak ke ujung hidung `distanceCm`,
+ * focal length `focalPx`. z ala MediaPipe dikalikan `zScale` (skala z asli tidak pasti).
  */
-function selfie(distanceCm: number, focalPx: number): Point[] {
+function selfie(pts: Point[], distanceCm: number, focalPx = 800, zScale = 1): Point[] {
   const s = 0.4 / 15.33 // skala yang dipakai saat membuat canonicalFace.json
-  const cm = BASE.map((p) => ({ X: (p.x - 0.5) / s, Y: (0.5 - p.y) / s, Z: -(p.z ?? 0) / s }))
+  const cm = pts.map((p) => ({ X: (p.x - 0.5) / s, Y: (0.5 - p.y) / s, Z: -(p.z ?? 0) / s }))
   const zNose = Math.max(...cm.map((p) => p.Z))
   return cm.map(({ X, Y, Z }) => {
     const depth = distanceCm + zNose - Z
-    return { x: (500 + (focalPx * X) / depth) / 1000, y: (500 - (focalPx * Y) / depth) / 1000, z: (-Z * focalPx) / distanceCm / 1000 }
+    return { x: (500 + (focalPx * X) / depth) / 1000, y: (500 - (focalPx * Y) / depth) / 1000, z: ((-Z * focalPx) / distanceCm / 1000) * zScale }
   })
 }
+const shoot = (pts: Point[], d: number, f?: number, zs?: number) => analyzeFrames([{ faces: [selfie(pts, d, f, zs)], width: 1000, height: 1000 }], 'upload')
 
-describe('4b. koreksi perspektif selfie', () => {
-  const f = defaultFocalPx(1000, 1000) // kamera setara 26 mm
+describe('4b. koreksi perspektif selfie (diperkirakan dari wajah sendiri)', () => {
   const canonicalR1 = measureFace(BASE, 1000, 1000, ORTHO).ratios.R1
 
-  it('tanpa koreksi, selfie 30 cm membuat wajah rata-rata terbaca Lonjong (bug lama)', () => {
-    const r = analyzeFrames([{ faces: [selfie(30, f)], width: 1000, height: 1000, focalPx: Infinity }], 'upload')
+  it('tanpa koreksi, selfie 30 cm membuat wajah rata-rata terbaca Lonjong (bug v2)', () => {
+    const r = analyzeFrames([{ faces: [selfie(BASE, 30)], width: 1000, height: 1000, ...ORTHO }], 'upload')
     console.log(`[perspektif] tanpa koreksi: R1=${r.ratios.R1}, ${r.shape.label} ${r.shape.percentages[r.shape.primary]}%`)
     expect(r.ratios.R1).toBeGreaterThan(1.3)
     expect(r.shape.primary).toBe('oblong')
   })
 
-  it.each([25, 30, 45])('dengan koreksi, selfie %i cm kembali Oval dan R1 ≈ wajah asli (< 4%)', (d) => {
-    const r = analyzeFrames([{ faces: [selfie(d, f)], width: 1000, height: 1000 }], 'upload') // focal default
-    console.log(`[perspektif] ${d} cm terkoreksi: R1=${r.ratios.R1}, ${r.shape.label} ${r.shape.percentages[r.shape.primary]}%`)
-    expect(Math.abs(r.ratios.R1 / canonicalR1 - 1)).toBeLessThan(0.04)
+  it.each([25, 35, 50])('selfie %i cm → Oval, R1 ≈ wajah asli (< 3%), jarak terperkirakan', (d) => {
+    const r = shoot(BASE, d)
+    console.log(`[perspektif] ${d} cm: R1=${r.ratios.R1}, ${r.shape.label} ${r.shape.percentages[r.shape.primary]}%, jarak ≈ ${r.rawMetrics.perspective.distanceCm} cm`)
+    expect(Math.abs(r.ratios.R1 / canonicalR1 - 1)).toBeLessThan(0.03)
     expect(r.shape.primary).toBe('oval')
-    expect(r.rawMetrics.perspective.applied).toBe(true)
+    expect(Math.abs((r.rawMetrics.perspective.distanceCm ?? 0) - d)).toBeLessThan(10)
   })
 
-  it('tetap tidak Lonjong walau perkiraan focal length meleset −20% / +25%', () => {
-    for (const k of [0.8, 1.25]) {
-      const r = analyzeFrames([{ faces: [selfie(30, f)], width: 1000, height: 1000, focalPx: f * k }], 'upload')
-      expect(r.shape.primary).not.toBe('oblong')
+  it('tidak bergantung pada focal length maupun skala z MediaPipe (penyebab hasil Diamond di v2.1)', () => {
+    for (const [f, zs] of [
+      [600, 1],
+      [1100, 1],
+      [800, 2],
+      [800, 0.5],
+    ]) {
+      expect(shoot(BASE, 30, f, zs).shape.primary).toBe('oval')
     }
+  })
+
+  it('bentuk wajah asli tetap terbaca setelah difoto dari dekat (tidak ikut "dikoreksi")', () => {
+    const cases: Array<[Point[], FaceShape]> = [
+      [make(vScale(1.15)), 'oblong'],
+      [make(xBelow(Y_NOSE, (t) => 1 + 0.18 * t)), 'square'],
+      [make(xAbove(Y_EYES, 1.1), xBelow(Y_NOSE, (t) => 1 - 0.14 * t)), 'heart'],
+      [make(xAbove(Y_EYES, 0.9), xBelow(Y_NOSE, () => 0.9)), 'diamond'],
+    ]
+    for (const [pts, shape] of cases) for (const d of [25, 40]) expect(shoot(pts, d).shape.primary).toBe(shape)
+  })
+
+  it('foto tanpa perspektif → κ ≈ 0', () => {
+    const m = toMetric(BASE, 1000, 1000)
+    expect(estimatePerspective(m, estimatePose(m).R).kappa).toBeLessThan(0.002)
   })
 
   it('menyimpan garis wajah (overlay) untuk ditampilkan di atas foto', () => {

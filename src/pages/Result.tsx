@@ -207,8 +207,14 @@ export default function Result() {
   const isOwner = analysis.user_id === profile?.id
   // v2 menyimpan raw_metrics; hasil lama (v1) tidak punya label kombinasi/keyakinan/ketidakpastian
   const raw = isV2Family(analysis.algorithm_version) ? analysis.raw_metrics : null
-  // v2 awal belum mengoreksi perspektif kamera → bentuk cenderung Lonjong
-  const noPerspective = analysis.algorithm_version === 'v2'
+  // Versi rumus lama yang diketahui bias: v2 (tanpa koreksi perspektif → condong Lonjong),
+  // v2.1 (koreksi perspektif terlalu kuat → condong Diamond, simetri terlalu ketat)
+  const outdatedNote =
+    analysis.algorithm_version === 'v2'
+      ? 'Hasil ini dari rumus v2 awal yang belum mengoreksi perspektif kamera, sehingga bentuk wajah cenderung terbaca Lonjong. Scan ulang untuk hasil yang lebih akurat.'
+      : analysis.algorithm_version === 'v2.1'
+        ? 'Hasil ini dari rumus v2.1 yang koreksi perspektifnya terlalu kuat (bentuk cenderung Diamond) dan penilaian simetrinya terlalu ketat. Scan ulang untuk hasil yang lebih akurat.'
+        : null
   const confidence = analysis.confidence ?? raw?.confidence ?? null
   const label = raw?.shapeLabel ?? FACE_SHAPE_LABEL[analysis.face_shape]
 
@@ -290,10 +296,10 @@ export default function Result() {
                 <AlertTriangle className="h-4 w-4 shrink-0" /> {w}
               </p>
             ))}
-            {noPerspective && (
+            {outdatedNote && (
               <p className="flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-                Hasil ini dari rumus v2 awal yang belum mengoreksi perspektif kamera, sehingga bentuk wajah cenderung terbaca Lonjong. Scan ulang untuk hasil yang lebih akurat.
+                {outdatedNote}
               </p>
             )}
             {!raw && <p className="text-xs text-ink-400">Hasil ini dihitung dengan rumus versi lama (v1). Scan ulang untuk hasil dengan rumus terbaru.</p>}

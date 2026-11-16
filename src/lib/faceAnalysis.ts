@@ -64,8 +64,8 @@ export interface FrameMetrics {
   /** Lebar/tinggi dalam satuan IOD. */
   widths: { faceHeight: number; foreheadWidth: number; cheekboneWidth: number; jawWidth: number; chinWidth: number }
   faceWidthRatio: number
-  /** Focal length (px) yang dipakai untuk koreksi perspektif; null = tidak dikoreksi. */
-  focalPx: number | null
+  /** Perkiraan jarak kamera (cm) dari koreksi perspektif; null = tanpa perspektif. */
+  distanceCm: number | null
 }
 
 /** Titik ternormalisasi (0..1) pada foto, untuk menggambar garis wajah. */
@@ -120,7 +120,7 @@ export interface RawMetrics {
   validFrames: number
   frameStd: { R1: number; balance: number }
   source: 'camera' | 'upload'
-  perspective: { applied: boolean; focalPx: number | null }
+  perspective: { applied: boolean; distanceCm: number | null }
   /** Garis wajah untuk ditampilkan di atas foto (v2.1+). */
   overlay: FaceOverlay | null
   shapeLabel: string
@@ -155,11 +155,8 @@ export interface FrameInput {
   height: number
   /** facialTransformationMatrixes[0].data (4×4 column-major), opsional. */
   matrix?: number[] | null
-  /**
-   * Focal length kamera dalam piksel gambar ini. Kosong = perkiraan dari FACE_CONFIG.perspective.
-   * Infinity = kamera ortografis (tanpa perspektif, mis. data sintetis).
-   */
-  focalPx?: number | null
+  /** false = jangan koreksi perspektif (mis. data sintetis tanpa perspektif). Default: otomatis. */
+  perspective?: boolean
 }
 
 export type FaceErrorCode = 'NO_FACE' | 'MULTIPLE_FACES' | 'TOO_SMALL' | 'TURNED' | 'PITCHED' | 'TILTED' | 'MOVING' | 'MODEL'
@@ -194,7 +191,6 @@ export const POSE_WARNING = 'Hasil kurang akurat, coba posisi lebih lurus.'
 const sub = (a: Vec3, b: Vec3): Vec3 => ({ x: a.x - b.x, y: a.y - b.y, z: a.z - b.z })
 const add = (a: Vec3, b: Vec3): Vec3 => ({ x: a.x + b.x, y: a.y + b.y, z: a.z + b.z })
 const mul = (a: Vec3, k: number): Vec3 => ({ x: a.x * k, y: a.y * k, z: a.z * k })
-const dot = (a: Vec3, b: Vec3) => a.x * b.x + a.y * b.y + a.z * b.z
 export const dist3 = (a: Vec3, b: Vec3) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z)
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v))
 const round = (v: number, d = 4) => Math.round(v * 10 ** d) / 10 ** d
@@ -335,27 +331,92 @@ export function toMetric(landmarks: Point[], width: number, height: number): Vec
   return landmarks.map((p) => ({ x: p.x * width, y: p.y * height, z: (p.z ?? 0) * width }))
 }
 
-/** Focal length (px) default dari asumsi setara 35 mm pada sisi terpanjang gambar. */
-export function defaultFocalPx(width: number, height: number, cfg: FaceConfig = FACE_CONFIG): number {
-  return (cfg.perspective.focal35mm / 36) * Math.max(width, height)
+/** Skala yang dipakai saat membuat canonicalFace.json dari canonical_face_model.obj (cm → 0..1). */
+const CANONICAL_SCALE = 0.4 / 15.33
+/** Model kanonik dalam cm (x kanan, y bawah, z menjauhi kamera). */
+const CANONICAL_CM: Vec3[] = CANONICAL.map((p) => ({ x: (p.x - 0.5) / CANONICAL_SCALE, y: (p.y - 0.5) / CANONICAL_SCALE, z: p.z / CANONICAL_SCALE }))
+
+export interface PerspectiveEstimate {
+  /** κ = 1/(jarak kamera − kedalaman rata-rata titik acuan), per cm. 0 = tanpa perspektif. */
+  kappa: number
+  /** Perkiraan jarak kamera ke wajah (cm); null bila tidak terdeteksi perspektif. */
+  distanceCm: number | null
 }
 
 /**
- * Koreksi perspektif: titik yang lebih jauh dari kamera (z lebih besar) tampak lebih kecil
- * sebesar D/(D+Δ). Kebalikannya: skala ulang tiap titik dengan (1 + Δz/f) terhadap pusat gambar.
- * Δz = kedalaman relatif MediaPipe (skala ≈ x) terhadap rata-rata titik kaku. Karena Δz dalam
- * piksel sudah mengecil saat wajah jauh, koreksi otomatis menyesuaikan jarak; yang diasumsikan
- * hanya focal length.
+ * Perkirakan kuatnya perspektif DARI WAJAH ITU SENDIRI — tanpa focal length dan tanpa skala z.
+ *
+ * Pada foto dekat, titik yang lebih dekat ke kamera (ujung hidung) tampak membesar dibanding
+ * titik yang lebih jauh (sudut mata, pelipis) dengan faktor 1/(1 − κ·Δkedalaman). Kita cari κ
+ * yang membuat titik-titik bagian dalam wajah paling cocok dengan model kanonik 3D MediaPipe
+ * (kedalaman dari model, bukan dari z MediaPipe). Titik yang DIUKUR (pipi, dahi, rahang, dagu)
+ * tidak dipakai agar bentuk wajah asli seseorang tidak ikut "dikoreksi".
  */
-export function perspectiveCorrect(pts: Vec3[], width: number, height: number, focalPx: number, cfg: FaceConfig = FACE_CONFIG): Vec3[] {
-  if (!Number.isFinite(focalPx) || focalPx <= 0) return pts
-  const anchors = cfg.landmarks.poseAnchors
-  const zRef = anchors.reduce((s, i) => s + pts[i].z, 0) / anchors.length
-  const cx = width / 2
-  const cy = height / 2
-  return pts.map((p) => {
-    const k = 1 + (p.z - zRef) / focalPx
-    return { x: cx + (p.x - cx) * k, y: cy + (p.y - cy) * k, z: p.z }
+export function estimatePerspective(obs: Vec3[], R: Mat3, cfg: FaceConfig = FACE_CONFIG): PerspectiveEstimate {
+  const A = cfg.perspective.anchors
+  const Q = A.map((i) => applyMat(R, CANONICAL_CM[i]))
+  const depth = Q.map((q) => -q.z) // positif = lebih dekat ke kamera
+  const dBar = depth.reduce((a, b) => a + b, 0) / depth.length
+  const O = A.map((i) => obs[i])
+  const ox = O.reduce((a, p) => a + p.x, 0) / O.length
+  const oy = O.reduce((a, p) => a + p.y, 0) / O.length
+
+  const residual = (k: number) => {
+    const P = Q.map((q, i) => {
+      const m = 1 / (1 - k * (depth[i] - dBar))
+      return { x: q.x * m, y: q.y * m }
+    })
+    const px = P.reduce((a, p) => a + p.x, 0) / P.length
+    const py = P.reduce((a, p) => a + p.y, 0) / P.length
+    let num = 0
+    let den = 0
+    P.forEach((p, i) => {
+      num += (O[i].x - ox) * (p.x - px) + (O[i].y - oy) * (p.y - py)
+      den += (p.x - px) ** 2 + (p.y - py) ** 2
+    })
+    const sc = den > 0 ? num / den : 0
+    return P.reduce((e, p, i) => e + (O[i].x - ox - sc * (p.x - px)) ** 2 + (O[i].y - oy - sc * (p.y - py)) ** 2, 0)
+  }
+
+  // Pencarian grid lalu penghalusan golden-section pada [0, κmax]
+  const kMax = cfg.perspective.maxKappa
+  const steps = 60
+  let best = 0
+  let bestE = residual(0)
+  for (let i = 1; i <= steps; i++) {
+    const k = (kMax * i) / steps
+    const e = residual(k)
+    if (e < bestE) {
+      bestE = e
+      best = k
+    }
+  }
+  let lo = Math.max(0, best - kMax / steps)
+  let hi = Math.min(kMax, best + kMax / steps)
+  const g = (Math.sqrt(5) - 1) / 2
+  for (let it = 0; it < 30; it++) {
+    const a = hi - g * (hi - lo)
+    const b = lo + g * (hi - lo)
+    if (residual(a) < residual(b)) hi = b
+    else lo = a
+  }
+  const kappa = (lo + hi) / 2
+  // Jarak dilaporkan ke ujung hidung (landmark 1), bukan ke pusat model kanonik
+  const noseDepth = -applyMat(R, CANONICAL_CM[1]).z
+  return { kappa, distanceCm: kappa > 1e-4 ? round(1 / kappa + dBar - noseDepth, 1) : null }
+}
+
+/** Hapus perbesaran perspektif dari semua titik (x, y) memakai κ dan kedalaman model kanonik. */
+export function removePerspective(obs: Vec3[], R: Mat3, kappa: number, cfg: FaceConfig = FACE_CONFIG): Vec3[] {
+  if (kappa <= 0) return obs
+  const A = cfg.perspective.anchors
+  const depthOf = (i: number) => -applyMat(R, CANONICAL_CM[i]).z
+  const dBar = A.reduce((s, i) => s + depthOf(i), 0) / A.length
+  const ox = A.reduce((s, i) => s + obs[i].x, 0) / A.length
+  const oy = A.reduce((s, i) => s + obs[i].y, 0) / A.length
+  return obs.map((p, i) => {
+    const k = 1 - kappa * (depthOf(i) - dBar) // kebalikan dari perbesaran 1/(1 − κ·Δ)
+    return { x: ox + (p.x - ox) * k, y: oy + (p.y - oy) * k, z: p.z }
   })
 }
 
@@ -409,78 +470,116 @@ function angleAt(at: Vec3, a: Vec3, b: Vec3): number {
   return deg(Math.atan2(Math.abs(u.x * v.y - u.y * v.x), u.x * v.x + u.y * v.y))
 }
 
-/** Bidang tengah wajah (least squares): titik pusat + normal (eigenvektor varians terkecil). */
-export function fitMidPlane(pts: Vec3[]): { point: Vec3; normal: Vec3 } {
+/** Garis tengah wajah 2D (least squares): titik pusat + arah (eigenvektor varians terbesar). */
+export function fitMidLine(pts: Vec3[]): { point: Vec3; dir: { x: number; y: number } } {
   const c = centroid(pts)
-  const C = [
-    [0, 0, 0],
-    [0, 0, 0],
-    [0, 0, 0],
-  ]
+  let sxx = 0
+  let sxy = 0
+  let syy = 0
   for (const p of pts) {
-    const d = [p.x - c.x, p.y - c.y, p.z - c.z]
-    for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) C[i][j] += d[i] * d[j]
+    const dx = p.x - c.x
+    const dy = p.y - c.y
+    sxx += dx * dx
+    sxy += dx * dy
+    syy += dy * dy
   }
-  const { values, vectors } = jacobiEigen(C)
-  let k = 0
-  for (let i = 1; i < 3; i++) if (values[i] < values[k]) k = i
-  const n = { x: vectors[0][k], y: vectors[1][k], z: vectors[2][k] }
-  const len = Math.hypot(n.x, n.y, n.z) || 1
-  return { point: c, normal: mul(n, 1 / len) }
-}
-
-/** Langkah 4 — rata-rata jarak (satuan IOD) antara titik kiri yang dicerminkan dan titik kanan. */
-export function mirrorAsymmetry(pts: Vec3[], iod: number, cfg: FaceConfig = FACE_CONFIG): number {
-  const plane = fitMidPlane(cfg.landmarks.midline.map((i) => pts[i]))
-  const mirror = (p: Vec3) => sub(p, mul(plane.normal, 2 * dot(sub(p, plane.point), plane.normal)))
-  const pairs = cfg.landmarks.symmetryPairs
-  const total = pairs.reduce((s, [l, r]) => s + dist3(mirror(pts[l]), pts[r]), 0)
-  return total / pairs.length / (iod || 1)
+  const { values, vectors } = jacobiEigen([
+    [sxx, sxy],
+    [sxy, syy],
+  ])
+  const k = values[0] >= values[1] ? 0 : 1
+  const len = Math.hypot(vectors[0][k], vectors[1][k]) || 1
+  return { point: c, dir: { x: vectors[0][k] / len, y: vectors[1][k] / len } }
 }
 
 /**
- * Ukur satu wajah (Langkah 0, 1, 4, 5) dan validasi pose (Langkah 7).
+ * Langkah 4 — rata-rata jarak (satuan IOD) antara titik kiri yang dicerminkan terhadap garis
+ * tengah dan titik kanan. Dihitung 2D pada wajah yang sudah difrontalkan: kedalaman z dari
+ * MediaPipe adalah komponen paling bergoyang dan bukan bagian dari simetri yang terlihat.
+ */
+export function mirrorAsymmetry(pts: Vec3[], iod: number, cfg: FaceConfig = FACE_CONFIG): number {
+  const line = fitMidLine(cfg.landmarks.midline.map((i) => pts[i]))
+  const mirror = (p: Vec3) => {
+    const vx = p.x - line.point.x
+    const vy = p.y - line.point.y
+    const t = vx * line.dir.x + vy * line.dir.y
+    return { x: line.point.x + 2 * t * line.dir.x - vx, y: line.point.y + 2 * t * line.dir.y - vy }
+  }
+  const pairs = cfg.landmarks.symmetryPairs
+  const total = pairs.reduce((s, [l, r]) => {
+    const m = mirror(pts[l])
+    return s + Math.hypot(m.x - pts[r].x, m.y - pts[r].y)
+  }, 0)
+  return total / pairs.length / (iod || 1)
+}
+
+/** Wajah yang sudah divalidasi, dikoreksi perspektif, dan difrontalkan. */
+export interface PreparedFace {
+  points: Vec3[]
+  pose: Pose
+  poseMediapipe: Pose | null
+  faceWidthRatio: number
+  perspective: PerspectiveEstimate
+}
+
+/**
+ * Langkah 0 + 7: validasi ukuran & pose, koreksi perspektif (otomatis dari wajah), frontalisasi.
  * Melempar FaceAnalysisError bila foto harus diulang.
  */
-export function measureFace(
+export function prepareFace(
   landmarks: Point[],
   width: number,
   height: number,
-  opts: { matrix?: number[] | null; focalPx?: number | null } = {},
+  opts: { matrix?: number[] | null; perspective?: boolean } = {},
   cfg: FaceConfig = FACE_CONFIG,
-): FrameMetrics {
+): PreparedFace {
   const L = cfg.landmarks
   const metric = toMetric(landmarks, width, height)
-  const focal = opts.focalPx ?? defaultFocalPx(width, height, cfg)
-  const applyPerspective = cfg.perspective.enabled && Number.isFinite(focal)
-  const raw = applyPerspective ? perspectiveCorrect(metric, width, height, focal, cfg) : metric
-
   const faceWidthRatio = Math.hypot(metric[L.cheekA].x - metric[L.cheekB].x, metric[L.cheekA].y - metric[L.cheekB].y) / width
   if (faceWidthRatio < cfg.validation.minFaceWidthRatio) throw fail('TOO_SMALL')
 
-  const { R, pose } = estimatePose(raw, cfg)
+  // Iterasi: rotasi dari titik terdistorsi sedikit salah (pitch palsu ±2–4°) → perkirakan κ →
+  // koreksi → perkirakan rotasi lagi dari wajah terkoreksi → ulangi. 3 putaran sudah konvergen.
+  let { R, pose } = estimatePose(metric, cfg)
+  let perspective: PerspectiveEstimate = { kappa: 0, distanceCm: null }
+  let corrected = metric
+  if (cfg.perspective.enabled && opts.perspective !== false) {
+    for (let iter = 0; iter < 3; iter++) {
+      perspective = estimatePerspective(metric, R, cfg)
+      corrected = removePerspective(metric, R, perspective.kappa, cfg)
+      ;({ R, pose } = estimatePose(corrected, cfg))
+    }
+  }
+
   const v = cfg.validation
   if (Math.abs(pose.yaw) > v.maxYaw) throw fail('TURNED')
   if (Math.abs(pose.pitch) > v.maxPitch) throw fail('PITCHED')
   if (Math.abs(pose.roll) > v.maxRoll) throw fail('TILTED')
 
-  const p = frontalize(raw, R, cfg)
-  const d = (a: number, b: number) => dist3(p[a], p[b])
-  const iod = d(L.irisA, L.irisB) || 1
+  return {
+    points: frontalize(corrected, R, cfg),
+    pose,
+    poseMediapipe: poseFromMediapipeMatrix(opts.matrix),
+    faceWidthRatio,
+    perspective: { kappa: round(perspective.kappa, 5), distanceCm: perspective.distanceCm },
+  }
+}
 
+/** Langkah 1, 4, 5 — semua ukuran dari wajah yang sudah difrontalkan (2D, tampak depan). */
+export function metricsFromPoints(p: Vec3[], cfg: FaceConfig = FACE_CONFIG): Pick<FrameMetrics, 'ratios' | 'aSymmetry' | 'proportions' | 'widths'> {
+  const L = cfg.landmarks
+  const d = (a: number, b: number) => Math.hypot(p[a].x - p[b].x, p[a].y - p[b].y)
+  const iod = d(L.irisA, L.irisB) || 1
   const H = d(L.top, L.chin) // tanpa ×1,2 — hanya titik yang terdeteksi
   const wForehead = d(L.foreheadA, L.foreheadB)
   const wCheek = d(L.cheekA, L.cheekB)
   const wJaw = d(L.jawA, L.jawB)
   const wChin = d(L.chinA, L.chinB)
-  const jawAngle =
-    (angleAt(p[L.jawA], p[L.cheekA], p[L.chin]) + angleAt(p[L.jawB], p[L.cheekB], p[L.chin])) / 2
-
+  const jawAngle = (angleAt(p[L.jawA], p[L.cheekA], p[L.chin]) + angleAt(p[L.jawB], p[L.cheekB], p[L.chin])) / 2
   const interEye = d(L.endocanthionA, L.endocanthionB)
   const eyeWidth = (d(L.exocanthionA, L.endocanthionA) + d(L.exocanthionB, L.endocanthionB)) / 2
   const noseWidth = d(L.alareA, L.alareB)
   const R1 = H / wCheek
-
   return {
     ratios: { R1, R2: wForehead / wCheek, R3: wJaw / wCheek, R4: wChin / wJaw, R5: jawAngle },
     aSymmetry: mirrorAsymmetry(p, iod, cfg),
@@ -492,8 +591,6 @@ export function measureFace(
       P5: d(L.mouthA, L.mouthB) / noseWidth,
       P6: R1,
     },
-    pose,
-    poseMediapipe: poseFromMediapipeMatrix(opts.matrix),
     widths: {
       faceHeight: H / iod,
       foreheadWidth: wForehead / iod,
@@ -501,9 +598,44 @@ export function measureFace(
       jawWidth: wJaw / iod,
       chinWidth: wChin / iod,
     },
-    faceWidthRatio,
-    focalPx: applyPerspective ? round(focal, 1) : null,
   }
+}
+
+/** Ukur satu wajah (prepareFace + metricsFromPoints). */
+export function measureFace(
+  landmarks: Point[],
+  width: number,
+  height: number,
+  opts: { matrix?: number[] | null; perspective?: boolean } = {},
+  cfg: FaceConfig = FACE_CONFIG,
+): FrameMetrics {
+  const prep = prepareFace(landmarks, width, height, opts, cfg)
+  return {
+    ...metricsFromPoints(prep.points, cfg),
+    pose: prep.pose,
+    poseMediapipe: prep.poseMediapipe,
+    faceWidthRatio: prep.faceWidthRatio,
+    distanceCm: prep.perspective.distanceCm,
+  }
+}
+
+/**
+ * Gabungkan beberapa frame menjadi SATU wajah: tiap frame dipusatkan & dibagi IOD, lalu
+ * diambil median per titik. Goyangan landmark antar-frame saling meniadakan sehingga tidak
+ * lagi terhitung sebagai asimetri palsu.
+ */
+export function medianFace(faces: Vec3[][], cfg: FaceConfig = FACE_CONFIG): Vec3[] {
+  const L = cfg.landmarks
+  const normalized = faces.map((p) => {
+    const c = centroid(cfg.landmarks.poseAnchors.map((i) => p[i]))
+    const iod = Math.hypot(p[L.irisA].x - p[L.irisB].x, p[L.irisA].y - p[L.irisB].y) || 1
+    return p.map((q) => ({ x: (q.x - c.x) / iod, y: (q.y - c.y) / iod, z: (q.z - c.z) / iod }))
+  })
+  return normalized[0].map((_, i) => ({
+    x: median(normalized.map((f) => f[i].x)),
+    y: median(normalized.map((f) => f[i].y)),
+    z: median(normalized.map((f) => f[i].z)),
+  }))
 }
 
 // ---------------------------------------------------------------------------
@@ -646,13 +778,22 @@ function medianRecord<K extends string>(records: Array<Record<K, number>>): Reco
 export function analyzeFrames(frames: FrameInput[], source: 'camera' | 'upload', cfg: FaceConfig = FACE_CONFIG): FaceAnalysisResult {
   if (frames.length === 0) throw fail('NO_FACE')
   const valid: FrameMetrics[] = []
+  const prepared: PreparedFace[] = []
   const errors: FaceAnalysisError[] = []
   let overlay: FaceOverlay | null = null
   for (const f of frames) {
     try {
       if (!f.faces || f.faces.length === 0) throw fail('NO_FACE')
       if (f.faces.length > 1) throw fail('MULTIPLE_FACES')
-      valid.push(measureFace(f.faces[0], f.width, f.height, { matrix: f.matrix, focalPx: f.focalPx }, cfg))
+      const prep = prepareFace(f.faces[0], f.width, f.height, { matrix: f.matrix, perspective: f.perspective }, cfg)
+      prepared.push(prep)
+      valid.push({
+        ...metricsFromPoints(prep.points, cfg),
+        pose: prep.pose,
+        poseMediapipe: prep.poseMediapipe,
+        faceWidthRatio: prep.faceWidthRatio,
+        distanceCm: prep.perspective.distanceCm,
+      })
       // Garis wajah diambil dari frame valid pertama (frame pertama ≈ saat foto utama diambil)
       overlay ??= extractOverlay(f.faces[0], f.width, f.height, cfg)
     } catch (err) {
@@ -672,11 +813,9 @@ export function analyzeFrames(frames: FrameInput[], source: 'camera' | 'upload',
   const r1Std = stdDev(valid.map((v) => v.ratios.R1))
   if (valid.length >= 2 && r1Std > cfg.multiFrame.maxFrameStd.R1) throw fail('MOVING')
 
-  const core: CoreMetrics = {
-    ratios: medianRecord(valid.map((v) => v.ratios)),
-    aSymmetry: median(valid.map((v) => v.aSymmetry)),
-    proportions: medianRecord(valid.map((v) => v.proportions)),
-  }
+  // Semua ukuran dihitung dari SATU wajah median (bukan median dari ukuran tiap frame)
+  const merged = metricsFromPoints(prepared.length > 1 ? medianFace(prepared.map((p) => p.points), cfg) : prepared[0].points, cfg)
+  const core: CoreMetrics = { ratios: merged.ratios, aSymmetry: merged.aSymmetry, proportions: merged.proportions }
   const scored = scoreMetrics(core, cfg)
   const balanceStd = stdDev(valid.map((v) => scoreMetrics(v, cfg).balanceScore))
   const uncertainty = valid.length >= 2 ? Math.max(1, Math.round(balanceStd)) : cfg.singleFrameUncertainty.balance
@@ -684,7 +823,7 @@ export function analyzeFrames(frames: FrameInput[], source: 'camera' | 'upload',
   const pose = medianRecord(valid.map((v) => v.pose)) as Pose
   const mpPoses = valid.map((v) => v.poseMediapipe).filter((p): p is Pose => p !== null)
   const poseMediapipe = mpPoses.length ? (medianRecord(mpPoses) as Pose) : null
-  const widths = medianRecord(valid.map((v) => v.widths))
+  const widths = merged.widths
 
   let confidence = confidenceFromGap(scored.gap, cfg)
   const warnings: string[] = []
@@ -740,7 +879,7 @@ export function analyzeFrames(frames: FrameInput[], source: 'camera' | 'upload',
       validFrames: valid.length,
       frameStd: { R1: round(r1Std, 5), balance: round(balanceStd, 3) },
       source,
-      perspective: { applied: valid[0].focalPx !== null, focalPx: valid[0].focalPx },
+      perspective: { applied: valid[0].distanceCm !== null, distanceCm: median(valid.map((v) => v.distanceCm ?? NaN).filter(Number.isFinite)) || null },
       overlay,
       shapeLabel: label,
       confidence,

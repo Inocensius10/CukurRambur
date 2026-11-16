@@ -8,8 +8,9 @@
 import type { FaceShape } from './types'
 
 // v2   : rumus jujur awal — TANPA koreksi perspektif (selfie dekat → hampir semua Lonjong).
-// v2.1 : + koreksi perspektif kamera, + data garis wajah (overlay) untuk halaman hasil.
-export const ALGORITHM_VERSION = 'v2.1' as const
+// v2.1 : + koreksi perspektif (asumsi lensa 26 mm) — terlalu kuat di perangkat nyata (condong Diamond).
+// v2.2 : perspektif diperkirakan dari wajah sendiri, simetri 2D, 15 frame digabung jadi satu wajah median.
+export const ALGORITHM_VERSION = 'v2.2' as const
 /** Hasil dengan versi ini memakai format raw_metrics v2 (untuk tampilan & ekspor). */
 export const isV2Family = (v: string | null | undefined): boolean => typeof v === 'string' && v.startsWith('v2')
 export type AlgorithmVersion = typeof ALGORITHM_VERSION
@@ -58,12 +59,15 @@ export interface FaceConfig {
   /**
    * Koreksi perspektif kamera. Selfie dekat membuat dahi/dagu (dekat kamera) tampak membesar
    * dan sisi wajah (jauh) mengecil → wajah tampak ±20% lebih panjang pada jarak 30 cm.
-   * Tiap titik diskalakan (1 + Δz/f) terhadap titik pusat gambar, Δz = kedalaman relatif MediaPipe.
+   * Kuatnya perspektif (κ) diperkirakan dari wajah itu sendiri (titik bagian dalam wajah vs
+   * model kanonik 3D) — tidak bergantung pada focal length kamera maupun skala z MediaPipe.
    */
   perspective: {
     enabled: boolean
-    /** Focal length setara 35 mm yang diasumsikan bila tidak diketahui (kamera HP/webcam ±24–28 mm). */
-    focal35mm: number
+    /** Titik bagian dalam wajah (bukan titik yang diukur) untuk memperkirakan κ. */
+    anchors: number[]
+    /** κ maksimum (1/cm) — 1/12 ≈ jarak kamera minimal ±12 cm. */
+    maxKappa: number
   }
   /** Rata-rata (μ) & simpangan baku (σ) populasi tiap rasio. */
   population: Record<RatioKey, { mu: number; sigma: number }>
@@ -192,9 +196,17 @@ export const FACE_CONFIG: FaceConfig = {
     ],
   },
 
-  // Simulasi model kanonik: tanpa koreksi, R1 selfie 30 cm = 1,39 (z1 = +3,4 → Lonjong 100%);
-  // dengan koreksi (focal tepat) = 1,13; focal meleset −20%/+25% → 1,08/1,17.
-  perspective: { enabled: true, focal35mm: 26 }, // focal35mm: TODO: kalibrasi
+  // v2.1 memakai asumsi lensa 26 mm + z MediaPipe → di perangkat nyata terlalu kuat (hasil
+  // condong Diamond). v2.2 memperkirakan κ langsung dari wajah. Titik acuan = hidung, sudut &
+  // kelopak mata, pipi depan, dan titik dekat telinga 127/356 (paling dalam → daya ungkit
+  // kedalaman ±10 cm). Alis & pelipis TIDAK dipakai karena ikut melebar pada wajah Hati.
+  // Simulasi 5 bentuk × 5 kondisi kamera (jarak 25–50 cm, lensa 26–35 mm, skala z ×0,5–×2,
+  // goyangan titik): 24/25 bentuk benar.
+  perspective: {
+    enabled: true,
+    anchors: [1, 4, 5, 195, 197, 6, 168, 33, 133, 362, 263, 159, 386, 145, 374, 116, 345, 50, 280, 127, 356],
+    maxKappa: 1 / 12,
+  },
 
   // μ dihitung dari wajah kanonik MediaPipe (src/lib/canonicalFace.json) memakai pipeline v2.
   // σ adalah nilai awal dari spesifikasi.
@@ -224,7 +236,10 @@ export const FACE_CONFIG: FaceConfig = {
   confidence: { highGap: 25, mediumGap: 10 },
 
   // Simetri = 100 · e^(−k·(A/A_med)²); k = ln(100/60) → wajah dengan A median mendapat 60.
-  symmetry: { aMedian: 0.025, k: Math.log(100 / 60) }, // aMedian: TODO: kalibrasi
+  // aMedian 0,025 (spesifikasi) terlalu kecil untuk landmark MediaPipe pada foto nyata: goyangan
+  // titik saja sudah ±0,02–0,03 IOD, sehingga hampir semua orang mendapat simetri < 20.
+  // 0,04 dengan simetri 2D + wajah median multi-frame. TODO: kalibrasi (npm run calibrate).
+  symmetry: { aMedian: 0.04, k: Math.log(100 / 60) },
 
   proportions: {
     P1: { ideal: 1.0, sigma: 0.1, label: 'Wajah tengah : bawah' }, // σ: TODO: kalibrasi

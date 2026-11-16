@@ -119,9 +119,7 @@ export default function Scan() {
       ctx.scale(-1, 1)
     }
     ctx.drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height)
-    // Focal length dihitung dari resolusi video ASLI (sebelum dipotong), lalu ikut diskalakan
-    const focalVideo = (FACE_CONFIG.perspective.focal35mm / 36) * Math.max(vw, vh)
-    return { canvas, focalPx: focalVideo * scale }
+    return { canvas }
   }
 
   /** Rekam ±1 detik (15 frame) agar hasil = median beberapa frame, bukan satu jepretan. */
